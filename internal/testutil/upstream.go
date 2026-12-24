@@ -244,18 +244,34 @@ func decodeArgs(req *mcp.CallToolRequest, v any) error {
 	return json.Unmarshal(req.Params.Arguments, v)
 }
 
+type echoArgs struct {
+	Name         string `json:"name"`
+	ReportClient bool   `json:"report_client"`
+	ReportEnv    string `json:"report_env"`
+	ReportMeta   bool   `json:"report_meta"`
+}
+
 func toolEcho(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	var args struct {
-		Name         string `json:"name"`
-		ReportClient bool   `json:"report_client"`
-		ReportEnv    string `json:"report_env"`
-		ReportMeta   bool   `json:"report_meta"`
-	}
+	var args echoArgs
 	if err := decodeArgs(req, &args); err != nil {
 		return nil, err
 	}
-	parts := []string{"hello " + args.Name}
-	if args.ReportClient {
+	if args.ReportClient || args.ReportEnv != "" || args.ReportMeta {
+		text, err := echoReport(req, &args)
+		if err != nil {
+			return nil, err
+		}
+		return textResult(text), nil
+	}
+	return textResult("hello " + args.Name), nil
+}
+
+// echoReport returns exactly one report: the first requested of report_client,
+// report_env, report_meta. Later tests compare these texts by exact equality or
+// by JSON round-trip, so nothing else may be included.
+func echoReport(req *mcp.CallToolRequest, args *echoArgs) (string, error) {
+	switch {
+	case args.ReportClient:
 		var clientInfo, clientCapabilities any
 		if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
 			if ip := ss.InitializeParams(); ip != nil {
@@ -265,21 +281,18 @@ func toolEcho(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResul
 		}
 		b, err := json.Marshal(map[string]any{"clientInfo": clientInfo, "clientCapabilities": clientCapabilities})
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		parts = append(parts, string(b))
-	}
-	if args.ReportEnv != "" {
-		parts = append(parts, os.Getenv(args.ReportEnv))
-	}
-	if args.ReportMeta {
+		return string(b), nil
+	case args.ReportEnv != "":
+		return os.Getenv(args.ReportEnv), nil
+	default:
 		b, err := json.Marshal(req.Params.GetMeta())
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		parts = append(parts, string(b))
+		return string(b), nil
 	}
-	return textResult(strings.Join(parts, "\n")), nil
 }
 
 func toolProgress(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

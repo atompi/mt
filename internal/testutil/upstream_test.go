@@ -3,6 +3,7 @@ package testutil
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -94,6 +95,44 @@ func TestHelper_DeadNeverAnswers(t *testing.T) {
 	case <-done:
 		t.Fatal("Dead answered")
 	case <-time.After(time.Second):
+	}
+}
+
+func TestHelper_EchoReportOutputsAreExact(t *testing.T) {
+	ctx := context.Background()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "0"}, nil).Connect(ctx, Transport(Dual, t.TempDir()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	if got := Call(t, ctx, cs, "echo", map[string]any{"name": "x", "report_env": EnvBehavior}); got != Dual {
+		t.Errorf("report_env = %q, want %q", got, Dual)
+	}
+
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "echo",
+		Arguments: map[string]any{"name": "x", "report_meta": true},
+		Meta:      mcp.Meta{"com.example/trace": "t1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(Text(t, res)), &meta); err != nil {
+		t.Fatalf("report_meta %q: %v", Text(t, res), err)
+	}
+	if meta["com.example/trace"] != "t1" {
+		t.Errorf("report_meta = %v, want com.example/trace t1", meta)
+	}
+
+	got := Call(t, ctx, cs, "echo", map[string]any{"name": "x", "report_client": true})
+	var client map[string]any
+	if err := json.Unmarshal([]byte(got), &client); err != nil {
+		t.Fatalf("report_client %q: %v", got, err)
+	}
+	if _, ok := client["clientInfo"]; !ok {
+		t.Errorf("report_client = %q, want a clientInfo key", got)
 	}
 }
 
