@@ -514,6 +514,7 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 - Inspector CLI 的非交互模式不声明 elicitation 能力，`trigger-elicitation-request` 得到上游的 -32021 错误，原样到达客户端（退出码 5，`jsonRpcCode: -32021`）。
 - Inspector 把无状态端口的 400 归为通用错误（退出码 1，`code: "error"`），因为失败发生在连接阶段而不是某个方法上；鉴权失败才是退出码 3。
 - 端口被占时 mt 报 `bridge <name>: listen <addr>: … bind: address already in use` 并以退出码 1 结束（5.2 的行为，顺手撞到的）。
+- npm 会把 `npx` 启动的完整命令行回显到 stderr（`npm notice run 'inspector' --cli … --header Authorization: Bearer …`），token 就在其中。这是 npm 的行为，不是 mt 的（mt 的日志里没有 token，已逐个文件核对），但在留有日志的终端或 CI 里按上面的命令行传 token 时要想到这一点。
 
 ## 附：SDK v1.9.1 里的依据
 
