@@ -13,22 +13,21 @@ const ClientName = "test-client"
 
 type bearerTransport struct {
 	token string
-	base  http.RoundTripper
+	// base is set only at construction; RoundTrip never writes it, so
+	// concurrent requests through one client stay race-free.
+	base http.RoundTripper
 }
 
 func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+t.token)
-	if t.base == nil {
-		t.base = http.DefaultTransport
-	}
 	return t.base.RoundTrip(req)
 }
 
 // HTTPClient returns a client that sends Authorization: Bearer <token> on
 // every request.
 func HTTPClient(token string) *http.Client {
-	return &http.Client{Transport: &bearerTransport{token: token}}
+	return &http.Client{Transport: &bearerTransport{token: token, base: http.DefaultTransport}}
 }
 
 // ConnectLegacy connects to the bridge URL using the legacy initialize
