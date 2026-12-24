@@ -149,3 +149,27 @@ func TestStateful_InputRequiredWithNothingToAskIsAnError(t *testing.T) {
 		t.Errorf("err = %v, want the load-shedding error", err)
 	}
 }
+
+// A tools/call that already carries inputResponses and requestState, which is
+// what a client's own retry arrives with, must reach the upstream with them:
+// the first round of the proxy's loop is the downstream's own request, not a
+// fresh one. The client declares no elicitation capability, so a proxy that
+// discards the answers and tries to fulfil the upstream's request itself
+// fails the call instead of completing it.
+func TestStateful_ForwardsInputResponsesAlreadyOnTheRequest(t *testing.T) {
+	env := startBridge(t, testutil.Dual, false, nil)
+	cs := connectLegacy(t, env, nil) // no elicitation capability
+	defer cs.Close()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:           "elicit_mrtr",
+		Arguments:      map[string]any{"message": "q"},
+		InputResponses: mcp.InputResponseMap{"q": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"answer": "42"}}},
+		RequestState:   "s1",
+	})
+	if err != nil {
+		t.Fatalf("call carrying its own inputResponses: %v", err)
+	}
+	if got := testutil.Text(t, res); got != "action=accept answer=42" {
+		t.Errorf("elicit_mrtr = %q, want the answer the request already carried", got)
+	}
+}

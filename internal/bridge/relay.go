@@ -349,7 +349,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := callToolParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.CallTool(ctx, q)
 		})
@@ -361,7 +361,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := getPromptParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.GetPrompt(ctx, q)
 		})
@@ -373,7 +373,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := readResourceParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.ReadResource(ctx, q)
 		})
@@ -386,15 +386,15 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 // relayMRTR runs a multi round-trip call on behalf of a legacy downstream
 // session, which cannot fulfil an input-required result itself; the SDK's
 // own loop for such clients sits inside the proxy's middleware and never
-// sees a forwarded result. Each round hands call the answers and the request
-// state of the round before, none to begin with. A result that asks for no
-// input is final, and a modern downstream gets every result as it came and
-// retries itself. A result that reports input required while carrying
-// neither requests nor state is the upstream shedding load, which a legacy
-// client can only be told by an error, as is reaching maxInputRounds.
-func (l *link) relayMRTR(ctx context.Context, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
-	var responses mcp.InputResponseMap
-	var state string
+// sees a forwarded result. The first round is the downstream's own request,
+// carrying the inputResponses and requestState it arrived with, which is
+// what a client's own retry arrives with; every later round carries what the
+// one before asked for and got. A result that asks for no input is final,
+// and a modern downstream gets every result as it came and retries itself.
+// A result that reports input required while carrying neither requests nor
+// state is the upstream shedding load, which a legacy client can only be
+// told by an error, as is reaching maxInputRounds.
+func (l *link) relayMRTR(ctx context.Context, responses mcp.InputResponseMap, state string, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
 	for round := 1; ; round++ {
 		res, err := call(responses, state)
 		if err != nil {
