@@ -71,6 +71,14 @@ func (l *link) upstream() *upstream {
 	return l.up
 }
 
+// upstreamPID is the pid recorded when the upstream was bound, so the start
+// and exit log lines always agree even if the process dies in between.
+func (l *link) upstreamPID() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pid
+}
+
 func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss, _ := req.GetSession().(*mcp.ServerSession)
@@ -138,8 +146,14 @@ func (l *link) finish() {
 		if up != nil {
 			up.Close()
 			<-up.Done()
-			attrs := []any{"component", "bridge", "bridge", l.b.cfg.Name, "pid", pid}
-			if err := up.Err(); err != nil {
+			// A nil wait error means the bridge closed the upstream; anything
+			// else is how the process ended on its own.
+			reason, err := "closed", up.Err()
+			if err != nil {
+				reason = "error"
+			}
+			attrs := []any{"component", "bridge", "bridge", l.b.cfg.Name, "pid", pid, "reason", reason}
+			if err != nil {
 				attrs = append(attrs, "error", err)
 			}
 			l.b.logger.Info("upstream process exited", attrs...)
@@ -191,7 +205,7 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 		return nil, err
 	}
 	l.setUpstream(u)
-	l.b.logger.Info("upstream process started", "component", "bridge", "bridge", l.b.cfg.Name, "pid", u.PID())
+	l.b.logger.Info("upstream process started", "component", "bridge", "bridge", l.b.cfg.Name, "pid", l.upstreamPID())
 	go l.awaitUpstream(u)
 	if ir, ok := res.(*mcp.InitializeResult); ok {
 		return mirrorInitialize(ir, u.session.InitializeResult()), nil
@@ -222,7 +236,7 @@ func (l *link) logRequest(ss *mcp.ServerSession, method string, params mcp.Param
 		attrs = append(attrs, "session", ss.ID())
 	}
 	if p, ok := params.(*mcp.CallToolParamsRaw); ok && p != nil {
-		attrs = append(attrs, "tool", p.Name)
+		attrs = append(attrs, "name", p.Name)
 	}
 	l.b.logger.Debug("request", attrs...)
 }

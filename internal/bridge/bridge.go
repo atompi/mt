@@ -109,18 +109,28 @@ func (b *Bridge) Addr() string {
 }
 
 // Serve runs the HTTP server until ctx ends, then closes every downstream
-// session, waits for their upstream processes to exit and returns nil.
+// session, waits for their upstream processes to exit and returns nil. If the
+// HTTP server stops on its own first, Serve tears everything down the same
+// way and returns the server's error.
 func (b *Bridge) Serve(ctx context.Context) error {
 	if b.ln == nil {
 		return errors.New("bridge is not listening")
 	}
 	b.ctx, b.cancel = context.WithCancel(ctx)
-	defer b.cancel()
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- b.server.Serve(b.ln) }()
-	<-b.ctx.Done()
+	var err error
+	select {
+	case <-b.ctx.Done():
+	case err = <-serveErr:
+	}
+	// Ending the lifetime context first stops any upstream connect still in
+	// flight, so the sessions below can close without waiting for it.
+	b.cancel()
 	b.shutdown()
-	err := <-serveErr
+	if err == nil {
+		err = <-serveErr
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

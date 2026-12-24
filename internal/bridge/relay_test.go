@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atompi/mt/internal/testutil"
@@ -49,5 +50,35 @@ func TestStateful_ForwardsToolRequests(t *testing.T) {
 	var werr *jsonrpc.Error
 	if !errors.As(err, &werr) || werr.Code != testutil.FailCode {
 		t.Errorf("error from upstream = %v, want code %d", err, testutil.FailCode)
+	}
+}
+
+func TestStateful_RequestLogNamesTheMethodAndTool(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	ctx := context.Background()
+	cs := connectLegacy(t, env, nil)
+	testutil.Call(t, ctx, cs, "echo", map[string]any{"name": "mt"})
+	if err := cs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The bridge logs the exit while tearing the link down, so the log is
+	// only quiescent once Serve has returned.
+	if err := env.stop(); err != nil {
+		t.Fatal(err)
+	}
+	var request, exit bool
+	for _, line := range strings.Split(env.Logs.String(), "\n") {
+		if strings.Contains(line, "method=tools/call") && strings.Contains(line, "name=echo") {
+			request = true
+		}
+		if strings.Contains(line, "upstream process exited") && strings.Contains(line, "reason=closed") {
+			exit = true
+		}
+	}
+	if !request {
+		t.Errorf("no request line names the method and the tool:\n%s", env.Logs.String())
+	}
+	if !exit {
+		t.Errorf("no exit line carries reason=closed:\n%s", env.Logs.String())
 	}
 }

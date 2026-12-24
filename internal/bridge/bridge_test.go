@@ -22,6 +22,7 @@ type testEnv struct {
 	Token  string
 	PidDir string
 	Logs   *bytes.Buffer
+	b      *Bridge
 	stopFn func() error
 }
 
@@ -80,7 +81,7 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 			t.Error("the bridge did not stop")
 		}
 	})
-	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, stopFn: stop}
+	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, b: b, stopFn: stop}
 }
 
 func hasTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string) bool {
@@ -174,4 +175,29 @@ func TestBridge_RejectsCrossSiteBrowserRequests(t *testing.T) {
 		t.Errorf("cross-site browser POST: status %d, want 403", resp.StatusCode)
 	}
 	testutil.WaitLivePIDs(t, env.PidDir, 0)
+}
+
+func TestBridge_ServeReturnsWhenTheListenerFails(t *testing.T) {
+	cmd, args, env := testutil.Command(testutil.Legacy, t.TempDir())
+	b, err := New(config.Bridge{Name: "abc", Listen: "127.0.0.1:0", Token: "secret", Cmd: cmd, Args: args, Env: env},
+		&Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Stderr: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- b.Serve(context.Background()) }()
+	if err := b.ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err == nil {
+			t.Fatal("Serve returned nil after its listener failed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after its listener failed")
+	}
 }
