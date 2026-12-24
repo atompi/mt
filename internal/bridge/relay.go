@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -13,10 +14,32 @@ import (
 )
 
 const (
-	methodInitialize = "initialize"
-	methodListTools  = "tools/list"
-	methodCallTool   = "tools/call"
+	methodInitialize            = "initialize"
+	methodDiscover              = "server/discover"
+	methodListPrompts           = "prompts/list"
+	methodGetPrompt             = "prompts/get"
+	methodListTools             = "tools/list"
+	methodCallTool              = "tools/call"
+	methodListResources         = "resources/list"
+	methodListResourceTemplates = "resources/templates/list"
+	methodReadResource          = "resources/read"
+	methodComplete              = "completion/complete"
+	methodPing                  = "ping"
+	methodSetLoggingLevel       = "logging/setLevel"
+
+	// progressTokenKey is the _meta key that carries a progress token; the
+	// SDK keeps its constant unexported.
+	progressTokenKey = "progressToken"
 )
+
+// tokenEntry remembers the downstream side of a progress token the proxy
+// minted: the original token, the session to notify and the context the
+// request runs under.
+type tokenEntry struct {
+	orig any
+	down *mcp.ServerSession
+	ctx  context.Context
+}
 
 // link is one proxy server together with the downstream session it serves
 // and that session's stdio upstream.
@@ -28,6 +51,11 @@ type link struct {
 	down *mcp.ServerSession
 	up   *upstream
 	pid  int
+
+	// tokens maps the proxy progress tokens in flight to their downstream
+	// side, and tokenSeq mints them; both guarded by mu.
+	tokens   map[string]tokenEntry
+	tokenSeq int
 
 	// initMu serializes initialize handling, so a client that sends it twice
 	// can never start two upstreams.
@@ -89,7 +117,14 @@ func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch method {
 		case methodInitialize:
 			return l.initialize(ctx, next, req)
-		case methodListTools, methodCallTool:
+		case methodDiscover:
+			return l.discover(ctx, next, req)
+		case methodPing:
+			return l.forwardPing(ctx, next, req)
+		case methodSetLoggingLevel:
+			return l.forwardSetLoggingLevel(ctx, next, req)
+		case methodListTools, methodCallTool, methodListPrompts, methodGetPrompt,
+			methodListResources, methodListResourceTemplates, methodReadResource, methodComplete:
 			return l.forward(ctx, next, method, req)
 		}
 		return next(ctx, method, req)
@@ -213,6 +248,43 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 	return res, nil
 }
 
+// discover answers server/discover from the proxy itself unless a modern
+// upstream is connected to ask instead: with no upstream there is nothing to
+// ask, and a legacy upstream rejects the method without a round trip.
+func (l *link) discover(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
+	u := l.upstream()
+	if u == nil || u.Legacy() {
+		return next(ctx, methodDiscover, req)
+	}
+	return u.session.Discover(ctx, discoverParams(req.GetParams().(*mcp.DiscoverParams)))
+}
+
+// forwardPing relays ping to a legacy upstream for its effect and returns the
+// SDK's own answer, because the result type is unexported. A modern upstream
+// rejects ping without a round trip, and a missing upstream has nothing to
+// answer, so both fall through to next.
+func (l *link) forwardPing(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
+	if u := l.upstream(); u != nil && u.Legacy() {
+		if err := u.session.Ping(ctx, pingParams(req.GetParams().(*mcp.PingParams))); err != nil {
+			return nil, err
+		}
+	}
+	return next(ctx, methodPing, req)
+}
+
+// forwardSetLoggingLevel relays logging/setLevel to a legacy upstream and
+// returns the SDK's own answer, because the result type is unexported. A
+// modern upstream has no logging feature, and a missing upstream has nothing
+// to tell, so both fall through to next.
+func (l *link) forwardSetLoggingLevel(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
+	if u := l.upstream(); u != nil && u.Legacy() {
+		if err := u.session.SetLoggingLevel(ctx, setLoggingLevelParams(req.GetParams().(*mcp.SetLoggingLevelParams))); err != nil {
+			return nil, err
+		}
+	}
+	return next(ctx, methodSetLoggingLevel, req)
+}
+
 func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	u := l.upstream()
 	if u == nil {
@@ -221,11 +293,33 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 			Message: fmt.Sprintf("no upstream for this session: initialize must succeed before %s", method),
 		}
 	}
+	ss, _ := req.GetSession().(*mcp.ServerSession)
 	switch p := req.GetParams().(type) {
 	case *mcp.CallToolParamsRaw:
-		return u.session.CallTool(ctx, callToolParams(p))
+		q := callToolParams(p)
+		release := l.swapProgressToken(ss, ctx, q)
+		defer release()
+		return u.session.CallTool(ctx, q)
 	case *mcp.ListToolsParams:
 		return u.session.ListTools(ctx, listToolsParams(p))
+	case *mcp.ListPromptsParams:
+		return u.session.ListPrompts(ctx, listPromptsParams(p))
+	case *mcp.GetPromptParams:
+		q := getPromptParams(p)
+		release := l.swapProgressToken(ss, ctx, q)
+		defer release()
+		return u.session.GetPrompt(ctx, q)
+	case *mcp.ListResourcesParams:
+		return u.session.ListResources(ctx, listResourcesParams(p))
+	case *mcp.ListResourceTemplatesParams:
+		return u.session.ListResourceTemplates(ctx, listResourceTemplatesParams(p))
+	case *mcp.ReadResourceParams:
+		q := readResourceParams(p)
+		release := l.swapProgressToken(ss, ctx, q)
+		defer release()
+		return u.session.ReadResource(ctx, q)
+	case *mcp.CompleteParams:
+		return u.session.Complete(ctx, completeParams(p))
 	}
 	return next(ctx, method, req)
 }
@@ -235,10 +329,103 @@ func (l *link) logRequest(ss *mcp.ServerSession, method string, params mcp.Param
 	if ss != nil {
 		attrs = append(attrs, "session", ss.ID())
 	}
-	if p, ok := params.(*mcp.CallToolParamsRaw); ok && p != nil {
-		attrs = append(attrs, "name", p.Name)
+	switch p := params.(type) {
+	case *mcp.CallToolParamsRaw:
+		if p != nil {
+			attrs = append(attrs, "name", p.Name)
+		}
+	case *mcp.GetPromptParams:
+		if p != nil {
+			attrs = append(attrs, "name", p.Name)
+		}
+	case *mcp.ReadResourceParams:
+		if p != nil {
+			attrs = append(attrs, "name", p.URI)
+		}
+	case *mcp.CompleteParams:
+		if p != nil && p.Ref != nil {
+			attrs = append(attrs, "name", p.Ref.Name)
+		}
 	}
 	l.b.logger.Debug("request", attrs...)
+}
+
+// tokened is the subset of request params that carries a progress token in
+// its _meta.
+type tokened interface {
+	mcp.Params
+	GetProgressToken() any
+	SetProgressToken(any)
+}
+
+// swapProgressToken replaces a downstream progress token on q with one the
+// proxy minted, registering the downstream side so notifications can be
+// mapped back. The returned release forgets the entry and must run once the
+// upstream call returned; when q carries no token it does nothing.
+func (l *link) swapProgressToken(ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
+	orig := q.GetProgressToken()
+	if orig == nil {
+		return func() {}
+	}
+	token, release := l.registerToken(ss, ctx, orig)
+	q.SetProgressToken(token)
+	return release
+}
+
+// registerToken mints a proxy progress token for the downstream token orig,
+// recording the session and context to restore for it. The returned release
+// forgets the entry.
+func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig any) (string, func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tokenSeq++
+	token := fmt.Sprintf("mt-%d", l.tokenSeq)
+	if l.tokens == nil {
+		l.tokens = make(map[string]tokenEntry)
+	}
+	l.tokens[token] = tokenEntry{orig: orig, down: ss, ctx: ctx}
+	return token, func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		delete(l.tokens, token)
+	}
+}
+
+// restoreToken maps a progress token carried by p back to the downstream
+// request that minted it, writing the original token back wherever p carried
+// the proxy's, and returning that request's session and context. Task 8's
+// notification side calls it; nothing in this task does.
+func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, bool) {
+	if paramsIsNil(p) {
+		return nil, nil, false
+	}
+	var token any
+	var inField, inMeta bool
+	if pn, ok := p.(*mcp.ProgressNotificationParams); ok && pn.ProgressToken != nil {
+		token, inField = pn.ProgressToken, true
+	}
+	if m := p.GetMeta(); m != nil {
+		if v := m[progressTokenKey]; v != nil {
+			if token == nil {
+				token = v
+			}
+			inMeta = true
+		}
+	}
+	key, _ := token.(string)
+	l.mu.Lock()
+	entry, hit := l.tokens[key]
+	l.mu.Unlock()
+	if !hit {
+		return nil, nil, false
+	}
+	if inField {
+		p.(*mcp.ProgressNotificationParams).ProgressToken = entry.orig
+	}
+	if inMeta {
+		p.GetMeta()[progressTokenKey] = entry.orig
+	}
+	return entry.down, entry.ctx, true
 }
 
 // clientIdentity is what the upstream client calls itself: the downstream
@@ -296,21 +483,60 @@ func mirrorInitialize(res, up *mcp.InitializeResult) *mcp.InitializeResult {
 	return &out
 }
 
-func listToolsParams(p *mcp.ListToolsParams) *mcp.ListToolsParams {
-	q := &mcp.ListToolsParams{}
-	if p != nil {
+// stripProtocolVersion replaces p's metadata in place with a copy that omits
+// the protocol version key the SDK injects for the upstream leg.
+func stripProtocolVersion(p mcp.Params) {
+	if paramsIsNil(p) {
+		return
+	}
+	p.SetMeta(forwardedMeta(p))
+}
+
+// paramsIsNil reports whether p is absent: a nil interface or a typed nil
+// pointer, the shapes GetParams returns for a missing params member. The
+// unexported isNil guard the SDK itself uses cannot be called from here.
+func paramsIsNil(p mcp.Params) bool {
+	return p == nil || reflect.ValueOf(p).IsNil()
+}
+
+// forwardedParams copies p and strips the protocol version from the copy's
+// metadata; an absent p yields a fresh zero value, which is what the protocol
+// wants for the methods that allow a missing params member.
+func forwardedParams[T any, P interface {
+	*T
+	mcp.Params
+}](p P) P {
+	q := P(new(T))
+	if !paramsIsNil(p) {
 		*q = *p
-		q.SetMeta(forwardedMeta(p))
+		stripProtocolVersion(q)
 	}
 	return q
 }
+
+func discoverParams(p *mcp.DiscoverParams) *mcp.DiscoverParams { return forwardedParams(p) }
+func pingParams(p *mcp.PingParams) *mcp.PingParams             { return forwardedParams(p) }
+func setLoggingLevelParams(p *mcp.SetLoggingLevelParams) *mcp.SetLoggingLevelParams {
+	return forwardedParams(p)
+}
+func listToolsParams(p *mcp.ListToolsParams) *mcp.ListToolsParams       { return forwardedParams(p) }
+func listPromptsParams(p *mcp.ListPromptsParams) *mcp.ListPromptsParams { return forwardedParams(p) }
+func getPromptParams(p *mcp.GetPromptParams) *mcp.GetPromptParams       { return forwardedParams(p) }
+func listResourcesParams(p *mcp.ListResourcesParams) *mcp.ListResourcesParams {
+	return forwardedParams(p)
+}
+func listResourceTemplatesParams(p *mcp.ListResourceTemplatesParams) *mcp.ListResourceTemplatesParams {
+	return forwardedParams(p)
+}
+func readResourceParams(p *mcp.ReadResourceParams) *mcp.ReadResourceParams { return forwardedParams(p) }
+func completeParams(p *mcp.CompleteParams) *mcp.CompleteParams             { return forwardedParams(p) }
 
 // callToolParams converts the raw server-side params into the typed params
 // the client sends. Absent or null arguments stay nil, which the SDK sends
 // as an empty object.
 func callToolParams(p *mcp.CallToolParamsRaw) *mcp.CallToolParams {
 	q := &mcp.CallToolParams{}
-	if p != nil {
+	if !paramsIsNil(p) {
 		q.Name = p.Name
 		q.InputResponses = p.InputResponses
 		q.RequestState = p.RequestState
@@ -325,6 +551,9 @@ func callToolParams(p *mcp.CallToolParamsRaw) *mcp.CallToolParams {
 // forwardedMeta copies a request's _meta without the protocol version the SDK
 // injects for the upstream leg.
 func forwardedMeta(p mcp.Params) map[string]any {
+	if paramsIsNil(p) {
+		return nil
+	}
 	m := p.GetMeta()
 	if m == nil {
 		return nil
