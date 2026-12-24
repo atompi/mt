@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -145,4 +147,50 @@ func TestUpstream_ReportsProcessExit(t *testing.T) {
 		t.Error("Err() = nil after the process exited")
 	}
 	testutil.WaitLivePIDs(t, piddir(t, cfg), 0)
+}
+
+// A grandchild inheriting the stdio pipes outlives the process the timeout
+// kills, and holds the pipes open: cmd.Wait, which the SDK's close sequence
+// waits on, is bounded by the WaitDelay mt sets, which also closes mt's ends
+// of the pipes and so unblocks the SDK's reader. The attempt is reported
+// within the bound, and no process of mt's is left behind.
+func TestConnectUpstream_TimesOutThoughAGrandchildHoldsThePipes(t *testing.T) {
+	wait := upstreamWaitDelay
+	upstreamWaitDelay = 300 * time.Millisecond
+	t.Cleanup(func() { upstreamWaitDelay = wait })
+	cfg := upstreamConfig(t, testutil.Grandchild)
+	dir := piddir(t, cfg)
+	t.Cleanup(func() {
+		for _, pid := range testutil.LivePIDs(filepath.Join(dir, "grandchild")) {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	memo := &eraMemo{}
+	memo.legacy.Store(true) // one attempt is enough to show the bound
+	type result struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, io.Discard)
+		done <- result{err, time.Since(start)}
+	}()
+	testutil.WaitLivePIDs(t, filepath.Join(dir, "grandchild"), 1) // the attempt is under way, and its process has a grandchild
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the attempt never returned with a grandchild holding the pipes")
+	}
+	if !errors.Is(res.err, ErrConnectTimeout) {
+		t.Fatalf("err = %v, want ErrConnectTimeout", res.err)
+	}
+	if res.elapsed > 3*time.Second {
+		t.Errorf("the attempt took %v with a grandchild holding the pipes", res.elapsed)
+	}
+	if pids := testutil.LivePIDs(dir); len(pids) != 0 {
+		t.Errorf("processes left behind: %v", pids)
+	}
 }

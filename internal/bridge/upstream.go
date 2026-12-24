@@ -20,6 +20,11 @@ import (
 // handshake within the configured timeout.
 var ErrConnectTimeout = errors.New("upstream did not finish connecting in time")
 
+// upstreamWaitDelay is the exec.Cmd's WaitDelay: once the upstream has
+// exited, Wait gives a grandchild holding the stdio pipes this long to let
+// go before closing mt's ends of them. A variable so tests can shorten it.
+var upstreamWaitDelay = 5 * time.Second
+
 const (
 	// legacyProtocolVersion is the newest version that predates the modern
 	// server/discover flow; it is what the legacy fallback pins.
@@ -43,6 +48,9 @@ type upstream struct {
 	prefixer *linePrefixer
 	pid      int
 	done     chan struct{}
+	// release ends the connection's own context; the SDK's reader stops
+	// once it does, so await calls it only after the connection is over.
+	release context.CancelFunc
 
 	mu      sync.Mutex
 	waitErr error
@@ -148,12 +156,22 @@ func legacySessionOptions() *mcp.ClientSessionOptions {
 }
 
 // dialUpstream performs one connection attempt against a freshly started
-// process, bounded by timeout. On timeout the process is killed and the
-// handshake's own cleanup is awaited before the attempt reports
-// ErrConnectTimeout.
+// process, bounded by timeout. On timeout the process is killed, the connect's
+// own context is cancelled so that Connect unwinds through the SDK's close
+// sequence, and that cleanup is awaited before the attempt reports
+// ErrConnectTimeout. The attempt stays bound to ctx, the owner's lifetime
+// context, throughout: the connect's context is derived from it and lives as
+// long as the connection does.
 func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderr io.Writer) (*upstream, error) {
 	cmd := exec.Command(cfg.Cmd, cfg.Args...)
 	cmd.Env = append(os.Environ(), cfg.EnvList()...)
+	// mt owns the Cmd, so mt bounds Wait: a grandchild that inherited the
+	// stdio pipes and outlives the process would otherwise hold Wait, and
+	// with it the SDK's close sequence, for as long as it lives. Past the
+	// delay Wait closes mt's ends of the pipes, which also unblocks the
+	// SDK's reader and the stderr copier, so await's flushPartial never
+	// races the copier.
+	cmd.WaitDelay = upstreamWaitDelay
 	prefixer := newLinePrefixer(cfg.Name, stderr)
 	cmd.Stderr = prefixer
 
@@ -168,38 +186,54 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 	client.AddReceivingMiddleware(receiving...)
 	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{}), inbound: in}
 
+	// connectCtx is the connection's own context: the SDK's reader stops
+	// once it is cancelled, so it is cancelled only when the connection is
+	// over, by await, or when this attempt gives up on the connection.
+	connectCtx, cancel := context.WithCancel(ctx)
 	type connectResult struct {
 		cs  *mcp.ClientSession
 		err error
 	}
 	ch := make(chan connectResult, 1)
 	go func() {
-		cs, err := client.Connect(ctx, transport, sessionOpts)
+		cs, err := client.Connect(connectCtx, transport, sessionOpts)
 		ch <- connectResult{cs, err}
 	}()
 
 	var res connectResult
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case res = <-ch:
-	case <-time.After(timeout):
+	case <-timer.C:
 		<-transport.started
 		if cmd.Process != nil {
 			cmd.Process.Kill()
 		}
+		// With the process dead, cancelling makes Connect give up its
+		// handshake and run the SDK's close sequence, whose Wait is
+		// bounded by cmd.WaitDelay should a grandchild hold the pipes.
+		cancel()
 		res = <-ch
 		if res.cs != nil {
 			res.cs.Close()
 		}
 		prefixer.flushPartial()
+		if ctx.Err() != nil && res.err != nil {
+			// The owner gave up, not the timer: report the connect's own
+			// error rather than invite a legacy retry on a dead context.
+			return nil, res.err
+		}
 		return nil, ErrConnectTimeout
 	}
 	if res.err != nil {
+		cancel()
 		prefixer.flushPartial()
 		return nil, res.err
 	}
 	// cmd.Process was written by Start on the connect goroutine, which
 	// returned before res arrived on ch.
-	u := &upstream{session: res.cs, inbound: in, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{})}
+	u := &upstream{session: res.cs, inbound: in, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{}), release: cancel}
 	go u.await()
 	return u, nil
 }
@@ -223,9 +257,13 @@ func (t *startedTransport) Connect(ctx context.Context) (mcp.Connection, error) 
 }
 
 // await records how the connection ended, drains any trailing partial stderr
-// line, and only then marks the upstream as done.
+// line, and only then marks the upstream as done. By then the stderr copier
+// has exited as well: cmd.Wait, which the SDK's close sequence awaits, has
+// returned, its WaitDelay bounding the wait should a grandchild hold the
+// pipe, and it closes the pipe's mt end.
 func (u *upstream) await() {
 	err := u.session.Wait()
+	u.release()
 	u.mu.Lock()
 	u.waitErr = err
 	u.mu.Unlock()
@@ -236,8 +274,9 @@ func (u *upstream) await() {
 // linePrefixer prefixes every complete line with [name] before passing it on.
 // Errors from the underlying writer are swallowed so that logging trouble can
 // never break the connection. Its Write is called by the single exec copy
-// goroutine; after the process has been waited for, flushPartial may run on
-// the session wait goroutine, so the two never overlap.
+// goroutine; flushPartial runs from await once the connection is over, which
+// is after cmd.Wait returned and the copier exited, bounded by cmd.WaitDelay
+// should a grandchild hold the pipe, so the two never overlap.
 type linePrefixer struct {
 	name string
 	w    io.Writer

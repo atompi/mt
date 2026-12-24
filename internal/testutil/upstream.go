@@ -32,6 +32,11 @@ const (
 	Modern = "modern"
 	Silent = "silent"
 	Dead   = "dead"
+	// Grandchild starts a grandchild that inherits its stdio and then blocks
+	// on stdin like Dead; the grandchild records its pid under
+	// <piddir>/grandchild, out of LivePIDs's way, and only stays alive.
+	Grandchild = "grandchild"
+	sleeper    = "sleeper"
 
 	ServerName       = "test-upstream"
 	ServerVersion    = "1.2.3"
@@ -92,9 +97,32 @@ func RunHelper() error {
 	case Dead:
 		_, err := io.Copy(io.Discard, os.Stdin)
 		return err
+	case Grandchild:
+		return serveWithGrandchild(piddir)
+	case sleeper:
+		// Neither reading stdin nor writing, so that closing the pipe mt
+		// holds does not end it: only the test that started it does.
+		time.Sleep(time.Minute)
+		return nil
 	default:
 		return fmt.Errorf("unknown upstream behavior %q", behavior)
 	}
+}
+
+// serveWithGrandchild starts a grandchild inheriting this process's stdio
+// and records it under piddir/grandchild, then blocks on stdin like Dead.
+func serveWithGrandchild(piddir string) error {
+	grand := exec.Command(os.Args[0])
+	grand.Env = append(os.Environ(),
+		EnvBehavior+"="+sleeper,
+		EnvPiddir+"="+filepath.Join(piddir, "grandchild"),
+	)
+	grand.Stdin, grand.Stdout, grand.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := grand.Start(); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, os.Stdin)
+	return err
 }
 
 // LivePIDs lists the pids recorded in piddir whose processes are still alive.
