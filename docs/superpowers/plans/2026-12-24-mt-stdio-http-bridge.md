@@ -648,6 +648,9 @@ func TestConnectUpstream_EnvironmentAndStderr(t *testing.T) {
 			t.Errorf("%s = %+v, %v; want %q", name, res, err, want)
 		}
 	}
+	// Read stderr only after Close: the SDK's close path joins the exec
+	// goroutine that copies stderr, making the buffer safe to read.
+	u.Close()
 	if !strings.Contains(stderr.String(), "[abc] upstream stderr line") {
 		t.Errorf("stderr = %q", stderr.String())
 	}
