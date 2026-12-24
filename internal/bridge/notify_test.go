@@ -108,6 +108,14 @@ func TestStateful_ForwardsListChanged(t *testing.T) {
 		t.Fatalf("add_tool = %q", got)
 	}
 	recv(t, changed, "a tools/list_changed notification")
+	// The sentinel's addition and removal must be announced as one change;
+	// the SDK debounces for 10 ms, so a second announcement would land well
+	// inside this window.
+	select {
+	case <-changed:
+		t.Error("the tool list change was announced twice")
+	case <-time.After(100 * time.Millisecond):
+	}
 	if !hasTool(t, ctx, cs, "added_tool") {
 		t.Error("added_tool is not visible after the change notification")
 	}
