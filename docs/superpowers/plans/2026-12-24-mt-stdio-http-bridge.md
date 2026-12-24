@@ -222,6 +222,8 @@ git commit -m "feat: load bridge configuration from strict YAML"
   - `func IsHelper() bool`、`func RunHelper() error`：`RunHelper` 在标准输入关闭前不返回。
   - `func LivePIDs(piddir string) []int`、`func WaitLivePIDs(t testing.TB, piddir string, want int) []int`：每 50 毫秒轮询，最多 10 秒。
   - `func ToolNamesOf(tools []*mcp.Tool) []string`：排序后的工具名。
+  - `func Text(t testing.TB, res *mcp.CallToolResult) string`：第一个内容块的文本；`res` 为 `nil` 时 `t.Fatal`。
+  - `func Call(t testing.TB, ctx context.Context, cs *mcp.ClientSession, name string, args map[string]any) string`：调用工具，出错时 `t.Fatal`，返回 `Text` 的结果。
   - `func HTTPClient(token string) *http.Client`：每个请求带 `Authorization: Bearer <token>`。
   - `func ConnectLegacy(ctx context.Context, url, token string, copts *mcp.ClientOptions) (*mcp.Client, *mcp.ClientSession, error)`：用 `ClientSessionOptions{ProtocolVersion: "2025-11-25"}` 连接，客户端身份是 `{Name: ClientName, Version: "0.0.1"}`。
   - `func ConnectModern(ctx context.Context, url, token string, copts *mcp.ClientOptions) (*mcp.Client, *mcp.ClientSession, error)`：同上，但 `ClientSessionOptions` 传 `nil`。
@@ -732,7 +734,7 @@ git commit -m "feat: connect to stdio upstreams with protocol era detection"
   - `func New(cfg config.Bridge, opts *Options) (*Bridge, error)`
   - `func (b *Bridge) Listen() error`、`func (b *Bridge) Addr() string`、`func (b *Bridge) Serve(ctx context.Context) error`（ctx 结束后回收全部上游并返回 `nil`）
   - `type link struct`：一个代理 Server 加它对应的上游和下游。`newLink(b *Bridge, identity *mcp.InitializeResult) *link`（`identity` 为 `nil` 时用占位值），方法 `setUpstream(*upstream)`、`upstream() *upstream`、`middleware(next mcp.MethodHandler) mcp.MethodHandler`
-  - 测试辅助（定义在 `bridge_test.go`）：`startBridge(t, behavior string, stateless bool, tune func(*Options)) *testEnv`；`testEnv` 有导出字段 `URL`、`Token`、`PidDir`、`Logs *bytes.Buffer`，方法 `livePIDs() []int`、`stop() error`；`call(t, ctx, cs, name string, args map[string]any) string`；`text(t, res *mcp.CallToolResult) string`；`hasTool(t, ctx, cs, name string) bool`；`connectLegacy(t, env, copts) *mcp.ClientSession`；`post(t, ctx, env, body string, headers map[string]string) *http.Response`；`mustRequest(t, ctx, env, body, headers) *http.Request`；常量 `initializeBody`
+  - 测试辅助（定义在 `bridge_test.go`）：`startBridge(t, behavior string, stateless bool, tune func(*Options)) *testEnv`；`testEnv` 有导出字段 `URL`、`Token`、`PidDir`、`Logs *bytes.Buffer`，方法 `livePIDs() []int`、`stop() error`；`hasTool(t, ctx, cs, name string) bool`；`connectLegacy(t, env, copts) *mcp.ClientSession`；`post(t, ctx, env, body string, headers map[string]string) *http.Response`；`mustRequest(t, ctx, env, body, headers) *http.Request`；常量 `initializeBody`
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -784,23 +786,6 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 		}
 	})
 	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, stopFn: stop}
-}
-
-func text(t *testing.T, res *mcp.CallToolResult) string {
-	t.Helper()
-	if res == nil {
-		t.Fatal("nil tool result")
-	}
-	return res.Content[0].(*mcp.TextContent).Text
-}
-
-func call(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string, args map[string]any) string {
-	t.Helper()
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
-	}
-	return text(t, res)
 }
 
 func hasTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string) bool {
@@ -931,7 +916,7 @@ func TestStateful_ForwardsToolRequests(t *testing.T) {
 	if got := testutil.ToolNamesOf(res.Tools); !slices.Equal(got, testutil.ToolNames) {
 		t.Errorf("tools = %v", got)
 	}
-	if got := call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); got != "hello mt" {
+	if got := testutil.Call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); got != "hello mt" {
 		t.Errorf("echo = %q", got)
 	}
 	_, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "fail"})
@@ -1060,7 +1045,7 @@ func TestStateful_PassesRequestMetadataThrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	var meta map[string]any
-	if err := json.Unmarshal([]byte(text(t, out)), &meta); err != nil {
+	if err := json.Unmarshal([]byte(testutil.Text(t, out)), &meta); err != nil {
 		t.Fatal(err)
 	}
 	if meta["com.example/trace"] != "t1" {
@@ -1080,7 +1065,7 @@ func TestStateful_ClientCapabilitiesReachUpstream(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cs.Close()
-		return call(t, context.Background(), cs, "echo", map[string]any{"report_client": true})
+		return testutil.Call(t, context.Background(), cs, "echo", map[string]any{"report_client": true})
 	}
 	withElicitation := report(&mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "decline"}, nil
@@ -1220,9 +1205,12 @@ func TestStateful_ShutdownStopsEveryUpstream(t *testing.T) {
 func TestStateful_FailedFirstPostLeavesNothingBehind(t *testing.T) {
 	env := startBridge(t, testutil.Legacy, false, nil)
 	ctx := context.Background()
+	// The SDK does not reject requests that arrive before initialize; it dispatches them and
+	// closes the uninitialized session afterwards. The bridge must answer with a JSON-RPC error.
 	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
-	if resp.StatusCode < 400 {
-		t.Errorf("tools/list without a session: status %d", resp.StatusCode)
+	raw, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(raw), `"error"`) {
+		t.Errorf("tools/list without a session must fail; response: %s", raw)
 	}
 	resp = post(t, ctx, env, `not json`, nil)
 	if resp.StatusCode != http.StatusBadRequest {
@@ -1330,7 +1318,7 @@ func TestStateful_ForwardsProgressNotifications(t *testing.T) {
 		want  string
 	}{{"tok-1", "tok-1"}, {7, "7"}} {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": tt.token}})
-		if err != nil || text(t, res) != "done" {
+		if err != nil || testutil.Text(t, res) != "done" {
 			t.Fatalf("progress with token %v = %+v, %v", tt.token, res, err)
 		}
 		for _, want := range []float64{1, 2} {
@@ -1353,7 +1341,7 @@ func TestStateful_ForwardsLogMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	if got := call(t, context.Background(), cs, "log", nil); got != "logged" {
+	if got := testutil.Call(t, context.Background(), cs, "log", nil); got != "logged" {
 		t.Fatalf("log = %q", got)
 	}
 	if got := recv(t, logged, "a log message"); got != "log line" {
@@ -1374,7 +1362,7 @@ func TestStateful_ForwardsListChanged(t *testing.T) {
 	if hasTool(t, ctx, cs, "added_tool") {
 		t.Fatal("added_tool is visible before it was added")
 	}
-	if got := call(t, ctx, cs, "add_tool", nil); got != "added" {
+	if got := testutil.Call(t, ctx, cs, "add_tool", nil); got != "added" {
 		t.Fatalf("add_tool = %q", got)
 	}
 	recv(t, changed, "a tools/list_changed notification")
@@ -1398,7 +1386,7 @@ func TestStateful_ForwardsResourceUpdates(t *testing.T) {
 	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: testutil.ResourceURI}); err != nil {
 		t.Fatal(err)
 	}
-	call(t, ctx, cs, "touch", nil)
+	testutil.Call(t, ctx, cs, "touch", nil)
 	if got := recv(t, updated, "a resources/updated notification"); got != testutil.ResourceURI {
 		t.Errorf("updated URI = %q", got)
 	}
@@ -1412,7 +1400,7 @@ func TestStateful_UntokenedNotificationsStillReachTheClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	if got := call(t, context.Background(), cs, "progress", nil); got != "done" {
+	if got := testutil.Call(t, context.Background(), cs, "progress", nil); got != "done" {
 		t.Fatalf("progress = %q", got)
 	}
 	for range 2 {
@@ -1477,7 +1465,7 @@ func TestStateful_ForwardsElicitation(t *testing.T) {
 	}}
 	cs := connectLegacy(t, env, copts)
 	defer cs.Close()
-	got := call(t, context.Background(), cs, "elicit_legacy", map[string]any{"message": "q"})
+	got := testutil.Call(t, context.Background(), cs, "elicit_legacy", map[string]any{"message": "q"})
 	if got != "action=accept answer=42" || asked != "q" {
 		t.Errorf("result = %q, asked = %q", got, asked)
 	}
@@ -1490,7 +1478,7 @@ func TestStateful_ForwardsSampling(t *testing.T) {
 	}}
 	cs := connectLegacy(t, env, copts)
 	defer cs.Close()
-	if got := call(t, context.Background(), cs, "sample", nil); got != "sampled" {
+	if got := testutil.Call(t, context.Background(), cs, "sample", nil); got != "sampled" {
 		t.Errorf("sample = %q", got)
 	}
 }
@@ -1503,7 +1491,7 @@ func TestStateful_ForwardsRootsList(t *testing.T) {
 	}
 	defer cs.Close()
 	client.AddRoots(&mcp.Root{URI: "file:///work", Name: "work"})
-	if got := call(t, context.Background(), cs, "roots", nil); got != "file:///work" {
+	if got := testutil.Call(t, context.Background(), cs, "roots", nil); got != "file:///work" {
 		t.Errorf("roots = %q", got)
 	}
 }
@@ -1522,7 +1510,7 @@ func TestStateful_DoesNotAdvertiseCapabilitiesTheClientLacks(t *testing.T) {
 func TestStateful_SessionsSeeOnlyTheirOwnClient(t *testing.T) {
 	env := startBridge(t, testutil.Legacy, false, nil)
 	report := func(copts *mcp.ClientOptions) string {
-		return call(t, context.Background(), connectLegacy(t, env, copts), "echo", map[string]any{"report_client": true})
+		return testutil.Call(t, context.Background(), connectLegacy(t, env, copts), "echo", map[string]any{"report_client": true})
 	}
 	withElicitation := report(&mcp.ClientOptions{ElicitationHandler: acceptElicitation})
 	without := report(nil)
@@ -1541,7 +1529,7 @@ func TestStateful_LegacyClientGetsInputRequestsFromAModernUpstream(t *testing.T)
 		t.Error("elicit_legacy should not work over the modern leg")
 	}
 	want := "action=accept answer=42"
-	if got := call(t, ctx, cs, "elicit_mrtr", map[string]any{"message": "q"}); got != want {
+	if got := testutil.Call(t, ctx, cs, "elicit_mrtr", map[string]any{"message": "q"}); got != want {
 		t.Errorf("elicit_mrtr = %q, want %q", got, want)
 	}
 }
@@ -1615,7 +1603,7 @@ func TestStateless_ServesModernClients(t *testing.T) {
 	if err != nil || !slices.Equal(testutil.ToolNamesOf(res.Tools), testutil.ToolNames) {
 		t.Fatalf("tools = %+v, %v", res, err)
 	}
-	if out := call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); out != "hello mt" {
+	if out := testutil.Call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); out != "hello mt" {
 		t.Errorf("echo = %q", out)
 	}
 	_, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "fail"})
@@ -1673,7 +1661,7 @@ func TestStateless_RejectsLegacyClients(t *testing.T) {
 func TestStateless_RequestCapabilitiesReachUpstream(t *testing.T) {
 	env := startBridge(t, testutil.Dual, true, nil)
 	report := func(copts *mcp.ClientOptions) string {
-		return call(t, context.Background(), connectModern(t, env, copts), "echo", map[string]any{"report_client": true})
+		return testutil.Call(t, context.Background(), connectModern(t, env, copts), "echo", map[string]any{"report_client": true})
 	}
 	withElicitation := report(&mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "decline"}, nil
@@ -1731,9 +1719,9 @@ func TestStateless_ForwardsListChangedAndResourceUpdates(t *testing.T) {
 		}
 	}
 	cs1.Close() // one of two subscribers leaves
-	call(t, ctx, cs2, "add_tool", nil)
+	testutil.Call(t, ctx, cs2, "add_tool", nil)
 	recv(t, changed2, "a tools/list_changed notification")
-	call(t, ctx, cs2, "touch", nil)
+	testutil.Call(t, ctx, cs2, "touch", nil)
 	if got := recv(t, updated2, "a resources/updated notification"); got != testutil.ResourceURI {
 		t.Errorf("updated URI = %q", got)
 	}
@@ -1750,7 +1738,7 @@ func TestStateless_UnknownFutureVersionGetsACleanError(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `-32022`) {
 		t.Errorf("status = %d, body = %s", resp.StatusCode, raw)
 	}
-	if out := call(t, context.Background(), connectModern(t, env, nil), "echo", map[string]any{"name": "still"}); out != "hello still" {
+	if out := testutil.Call(t, context.Background(), connectModern(t, env, nil), "echo", map[string]any{"name": "still"}); out != "hello still" {
 		t.Errorf("the bridge stopped working after the bad version: %q", out)
 	}
 }
@@ -1763,7 +1751,7 @@ func TestStateless_LegacyUpstreamServesModernClients(t *testing.T) {
 	if res, err := cs.ListTools(ctx, nil); err != nil || !slices.Equal(testutil.ToolNamesOf(res.Tools), testutil.ToolNames) {
 		t.Fatalf("tools = %+v, %v", res, err)
 	}
-	if out := call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); out != "hello mt" {
+	if out := testutil.Call(t, ctx, cs, "echo", map[string]any{"name": "mt"}); out != "hello mt" {
 		t.Errorf("echo = %q", out)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1794,7 +1782,7 @@ func TestStateless_ForwardsProgressNotifications(t *testing.T) {
 	cs := connectModern(t, env, copts)
 	defer cs.Close()
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": "tok-9"}})
-	if err != nil || text(t, res) != "done" {
+	if err != nil || testutil.Text(t, res) != "done" {
 		t.Fatalf("progress = %+v, %v", res, err)
 	}
 	for _, want := range []float64{1, 2} {
@@ -1836,7 +1824,7 @@ func TestStateless_ModernClientHandlesInputRequests(t *testing.T) {
 	cs := connectModern(t, env, &mcp.ClientOptions{ElicitationHandler: acceptElicitation})
 	defer cs.Close()
 	want := "action=accept answer=42"
-	if got := call(t, context.Background(), cs, "elicit_mrtr", map[string]any{"message": "q"}); got != want {
+	if got := testutil.Call(t, context.Background(), cs, "elicit_mrtr", map[string]any{"message": "q"}); got != want {
 		t.Errorf("elicit_mrtr = %q, want %q", got, want)
 	}
 }
@@ -2008,7 +1996,7 @@ func TestRun_ServesBridgesAndStopsWithContext(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, path, false, io.Discard) }()
 	cs := waitUntilConnected(t, "http://"+addr+bridge.EndpointPath)
-	if got := call(t, context.Background(), cs, "echo", map[string]any{"name": "cli"}); got != "hello cli" {
+	if got := testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "cli"}); got != "hello cli" {
 		t.Errorf("echo = %q", got)
 	}
 	cancel()
@@ -2041,7 +2029,7 @@ func TestRun_DebugFlagLogsRequests(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, path, true, &out) }()
 	cs := waitUntilConnected(t, "http://"+addr+bridge.EndpointPath)
-	call(t, context.Background(), cs, "echo", map[string]any{"name": "sensitive-argument"})
+	testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "sensitive-argument"})
 	cancel()
 	<-done
 	logged := out.String()
@@ -2053,8 +2041,6 @@ func TestRun_DebugFlagLogsRequests(t *testing.T) {
 	}
 }
 ```
-
-`cmd` 包的测试用到 `call` 和 `text`：把 Task 5 `bridge_test.go` 里这两个函数原样复制一份到 `root_test.go`。
 
 - [ ] **Step 2: 运行，确认失败**
 

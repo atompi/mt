@@ -293,7 +293,7 @@ mcps:
 **有状态模式（`stateless: false`）**：每个 HTTP 会话独占一个 stdio 子进程。
 
 - SDK 对每个不带 `Mcp-Session-Id` 的 POST 调一次 `getServer` 并新建会话。此时只创建代理 Server 和会话状态，不启动上游。
-- `initialize` 到达时才启动上游并连接。如果首个 POST 不是 `initialize`，SDK 会拒绝该请求并在请求结束后关闭会话。
+- `initialize` 到达时才启动上游并连接。如果首个 POST 不是 `initialize`，SDK 并不拒绝这个请求，而是照常分发；此时桥还没有上游，转发中间件返回一个 JSON-RPC 错误。请求结束后 SDK 因为会话没有初始化而关闭它，不留状态。
 - 会话结束的触发：客户端发 DELETE；1 小时内没有新的 POST，SDK 因空闲超时关闭会话；上游进程退出。
 - 两个方向任一结束都要关闭另一方向：
   - 会话结束 → `ClientSession.Close()`。SDK 的实现是关 stdin、等待、SIGTERM、等待、SIGKILL。
@@ -448,6 +448,7 @@ mcps:
 17. 旧协议客户端的多轮请求由代理自己处理，而不是依靠 SDK 的中间件（见 5.5）。SDK 的中间件装在代理的中间件内侧，转发不会经过它。
 18. 请求级的 Debug 日志改在转发中间件里记录（见 5.9）。
 19. 无状态模式开启 `PropagateRequestCancellation`（见 5.3）。这一处改变了行为：不开的话，无状态桥上客户端取消请求不会传到上游。
+20. 派发前核对 SDK 源码后修正的表述（见 5.7）：SDK 不拒绝 `initialize` 之前的请求，这类请求由桥返回 JSON-RPC 错误。对外行为没有变化。
 
 ## 附：SDK v1.9.1 里的依据
 
