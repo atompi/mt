@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"slices"
 	"testing"
@@ -28,6 +29,21 @@ func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // every request.
 func HTTPClient(token string) *http.Client {
 	return &http.Client{Transport: &bearerTransport{token: token, base: http.DefaultTransport}}
+}
+
+// FreePort returns host:port for a free port on 127.0.0.1, releasing the port
+// again as soon as it is bound.
+func FreePort(t testing.TB) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
 }
 
 // ConnectLegacy connects to the bridge URL using the legacy initialize

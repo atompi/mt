@@ -144,6 +144,18 @@ func (b *Bridge) Serve(ctx context.Context) error {
 	return err
 }
 
+// releaseListener closes the listener Listen bound when Serve will never run
+// for this bridge, as Serve's own shutdown otherwise does. It has no effect
+// before Listen.
+func (b *Bridge) releaseListener() error {
+	if b.ln == nil {
+		return nil
+	}
+	err := b.ln.Close()
+	b.ln = nil
+	return err
+}
+
 func (b *Bridge) shutdown() {
 	// The lock is held for the snapshot only. sharedLink holds it across a
 	// whole connect, and Serve has already ended the lifetime context, so a
@@ -235,4 +247,60 @@ func (b *Bridge) forget(l *link) {
 	b.mu.Lock()
 	delete(b.links, l)
 	b.mu.Unlock()
+}
+
+// Serve runs every configured bridge at once. It binds every address before
+// any bridge serves, so a failing bind is reported, naming its bridge, while
+// nothing is up yet, and the listeners already bound are released. The
+// bridges then serve together: ctx ending stops them all and Serve returns
+// nil, while a bridge whose server stops on its own with an error cancels the
+// rest through their context, and the first such error is returned once every
+// bridge has returned.
+func Serve(ctx context.Context, cfgs []config.Bridge, opts *Options) error {
+	bridges := make([]*Bridge, 0, len(cfgs))
+	for _, cfg := range cfgs {
+		b, err := New(cfg, opts)
+		if err != nil {
+			releaseListeners(bridges)
+			return fmt.Errorf("bridge %s: %w", cfg.Name, err)
+		}
+		bridges = append(bridges, b)
+	}
+	for _, b := range bridges {
+		if err := b.Listen(); err != nil {
+			err = fmt.Errorf("bridge %s: %w", b.cfg.Name, err)
+			releaseListeners(bridges)
+			return err
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, len(bridges))
+	var wg sync.WaitGroup
+	for _, b := range bridges {
+		wg.Go(func() {
+			if err := b.Serve(runCtx); err != nil {
+				errs <- err
+				cancel()
+			}
+		})
+	}
+	// A ctx end makes each bridge return nil, and a bridge error cancels
+	// runCtx so the rest return too; either way every bridge is awaited.
+	wg.Wait()
+	select {
+	case err := <-errs:
+		return err
+	default:
+		return nil
+	}
+}
+
+// releaseListeners releases the listeners of bridges already bound, so a
+// later failure leaves no address behind.
+func releaseListeners(bridges []*Bridge) {
+	for _, b := range bridges {
+		_ = b.releaseListener()
+	}
 }
