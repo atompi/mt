@@ -12,9 +12,8 @@ import (
 const EndpointPath = "/mcp"
 
 const (
-	bearerChallenge       = `Bearer realm="mt"`
-	bearerInvalidToken    = `Bearer realm="mt", error="invalid_token"`
-	unauthorizedPlainText = "unauthorized\n"
+	bearerChallenge    = `Bearer realm="mt"`
+	bearerInvalidToken = `Bearer realm="mt", error="invalid_token"`
 )
 
 // bearerAuth authenticates requests with a shared bearer token. Failures are
@@ -27,14 +26,14 @@ func bearerAuth(token string, logger *slog.Logger, next http.Handler) http.Handl
 		if !ok {
 			logger.Warn("missing bearer credential", "component", "bridge", "remoteAddr", r.RemoteAddr)
 			w.Header().Set("WWW-Authenticate", bearerChallenge)
-			http.Error(w, unauthorizedPlainText, http.StatusUnauthorized)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		got := sha256.Sum256([]byte(credential))
 		if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
 			logger.Warn("invalid bearer credential", "component", "bridge", "remoteAddr", r.RemoteAddr)
 			w.Header().Set("WWW-Authenticate", bearerInvalidToken)
-			http.Error(w, unauthorizedPlainText, http.StatusUnauthorized)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
