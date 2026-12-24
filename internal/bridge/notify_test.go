@@ -367,3 +367,26 @@ func TestRegisterTokenMintsNothingWithoutAPrefix(t *testing.T) {
 		t.Errorf("the downstream token was replaced without a prefix: %v", q.GetProgressToken())
 	}
 }
+
+// giveUp's caught-up path must wake the waiters too: one blocked on the
+// counters would otherwise sit out its own timer for a change that already
+// happened.
+func TestInboundGiveUpWakesItsWaiters(t *testing.T) {
+	in := newInbound()
+	in.readOne()
+	in.readOne()
+	in.handledOne()
+	in.handledOne() // caught up by now
+	// The channel a waiter arriving now would block on.
+	in.mu.Lock()
+	stepped := in.stepped
+	in.mu.Unlock()
+	if !in.giveUp(2) {
+		t.Fatal("giveUp reported the counters short of the target")
+	}
+	select {
+	case <-stepped:
+	default:
+		t.Error("a waiter on the counters was not woken by giveUp's caught-up path")
+	}
+}

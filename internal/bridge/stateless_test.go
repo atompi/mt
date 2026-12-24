@@ -385,3 +385,28 @@ func TestStateful_ModernVersionHeaderIsRejectedByTheBridge(t *testing.T) {
 		t.Errorf("a mode rejection was logged:\n%s", logs)
 	}
 }
+
+// A failed shared connect is logged once, with its cause: the request that
+// triggered it fails, and the operator reading the log sees one line, not a
+// warn with the cause followed by an error without it.
+func TestStateless_FailedSharedConnectIsLoggedOnceWithTheCause(t *testing.T) {
+	env := startBridge(t, testutil.Dead, true, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, _, err := testutil.ConnectModern(ctx, env.URL, env.Token, nil); err == nil {
+		t.Fatal("a bridge whose upstream cannot start must not connect")
+	}
+	if err := env.stop(); err != nil {
+		t.Fatal(err)
+	}
+	logs := env.Logs.String()
+	if n := strings.Count(logs, "upstream connect failed"); n != 1 {
+		t.Errorf("the failed connect was logged %d times, want once:\n%s", n, logs)
+	}
+	if strings.Contains(logs, "no shared link") {
+		t.Errorf("a second line without the cause was logged:\n%s", logs)
+	}
+	if !strings.Contains(logs, "connect failed") || !strings.Contains(logs, "error=") {
+		t.Errorf("the failure was logged without its cause:\n%s", logs)
+	}
+}

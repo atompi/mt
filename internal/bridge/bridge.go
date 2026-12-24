@@ -29,6 +29,10 @@ const (
 // tests can shorten it.
 var shutdownTimeout = 20 * time.Second
 
+// idleTimeout is the http.Server's IdleTimeout, for connections between
+// requests. A variable so tests can shorten it.
+var idleTimeout = 2 * time.Minute
+
 // Options tunes a Bridge. A nil Logger means slog.Default(), a nil Stderr
 // means os.Stderr, a zero ConnectTimeout means 60s and a zero
 // SessionTimeout means one hour.
@@ -97,7 +101,11 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	h = bearerAuth(cfg.Name, cfg.Token, o.Logger, h)
 	mux := http.NewServeMux()
 	mux.Handle(EndpointPath, h)
-	b.server = &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
+	// IdleTimeout applies to keep-alive connections between requests only; a
+	// request stream in progress is an active connection, which it does not
+	// touch. Without it an unauthenticated client could hold idle connections
+	// open indefinitely.
+	b.server = &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: idleTimeout}
 	return b, nil
 }
 
@@ -234,9 +242,9 @@ func (b *Bridge) shutdown() {
 // one in stateless mode, a fresh one for each new session otherwise.
 func (b *Bridge) getServer(req *http.Request) *mcp.Server {
 	if b.cfg.Stateless {
+		// A failed connect is logged, with its cause, by sharedLink.
 		l := b.sharedLink()
 		if l == nil {
-			b.logger.Error("no shared link for the request", "component", "bridge", "bridge", b.cfg.Name)
 			return nil
 		}
 		return l.proxy()

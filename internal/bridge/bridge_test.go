@@ -1,10 +1,13 @@
 package bridge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -275,5 +278,49 @@ func TestBridge_SDKSessionLinesAreLoggedAtDebug(t *testing.T) {
 				t.Errorf("stateless %v: SDK session line %q is not logged at Debug:\n%s", stateless, line, text)
 			}
 		}
+	}
+}
+
+// An idle keep-alive connection is closed after the server's idle timeout,
+// which bounds what an unauthenticated client can hold open; a request
+// stream in progress is an active connection, and the timeout does not
+// touch it.
+func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
+	prev := idleTimeout
+	idleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { idleTimeout = prev })
+	env := startBridge(t, testutil.Legacy, false, nil)
+
+	// A request answered and the connection left idle: the server closes it,
+	// which the client sees as EOF, not as its own read deadline expiring.
+	addr := strings.TrimSuffix(strings.TrimPrefix(env.URL, "http://"), EndpointPath)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n\r\n", EndpointPath, addr, env.Token)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	start := time.Now()
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("an idle connection was not closed by the server after its response: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < idleTimeout {
+		t.Errorf("the idle connection was closed after %v, before the %v timeout", elapsed, idleTimeout)
+	}
+
+	// A session's standalone stream, open across several timeouts, and a
+	// call on that session afterwards: both still work.
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+	time.Sleep(3 * idleTimeout)
+	if _, err := cs.ListTools(context.Background(), nil); err != nil {
+		t.Errorf("a session with an open stream did not survive the idle timeout: %v", err)
 	}
 }
