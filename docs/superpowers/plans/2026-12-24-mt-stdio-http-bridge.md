@@ -25,7 +25,7 @@
 - 上游连接：先按默认方式 `Client.Connect`（SDK 会先探测 `server/discover`）；超时则终止子进程，换新子进程用 `&mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"}` 重试；重试成功后在本桥内记住。连接超时默认 60 秒，有状态会话空闲超时默认 1 小时，都是常量，通过 `Options` 可替换。连接操作绑定桥的 ctx，不绑定 HTTP 请求的 ctx。
 - 每个上游客户端都设 `MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true}`。
 - 有状态模式的代理 Server 用占位值 `Capabilities: &mcp.ServerCapabilities{}`，真正的值在 `initialize` 结果里改写。
-- 进度 token：代理生成的 token 必须是 Go `string`（SDK 的 `SetProgressToken` 遇到其它类型会 panic）；还原下游原始 token 时直接写 `_meta["progressToken"]`，不要用 `SetProgressToken`。
+- 进度 token：下游请求里的 token 在 `params._meta.progressToken`，参数类型的 `GetProgressToken()` 读的就是它。代理生成的 token 必须是 Go `string`（SDK 的 `SetProgressToken` 遇到其它类型会 panic）。上游的进度通知不同：token 在 `*mcp.ProgressNotificationParams` 的 `ProgressToken` 字段上（协议把它放在 params 顶层），`_meta` 里可能另有一份；这个类型没有 `GetProgressToken` 和 `SetProgressToken` 方法。还原下游的原始 token 时直接给字段和 `_meta` 赋值。日志通知的 token 只可能出现在 `_meta` 里。
 - 转发时从 `_meta` 里删掉 `mcp.MetaKeyProtocolVersion`，其余键原样保留。
 - 任何 HTTP 请求的内容都不能影响子进程的命令、参数或环境变量。子进程环境 = `os.Environ()` 加配置的 `env`。
 - token、工具参数、请求体永远不写日志，token 不传给上游。上游 stderr 每行加 `[name] ` 前缀后写到 `Options.Stderr`。
@@ -337,7 +337,7 @@ Expected: FAIL，编译错误 `undefined: Transport`
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| `echo` | `name`，可选 `report_client`、`report_env`、`report_meta` | 返回 `hello <name>`。`report_client` 为真返回 JSON 文本 `{"clientInfo":…,"clientCapabilities":…}`，取自 `req.GetSession().(*mcp.ServerSession).InitializeParams()`。`report_env` 返回该环境变量的值。`report_meta` 返回请求 `_meta` 的 JSON。 |
+| `echo` | `name`，可选 `report_client`、`report_env`、`report_meta` | 三个 `report_*` 都没设时返回 `hello <name>`。设了任何一个时，第一个文本块只含那一份报告本身，不带问候语（同时设了多个时按 `report_client`、`report_env`、`report_meta` 的先后取第一个）。后面的任务会把这份文本当 JSON 解析，或拿它与环境变量的值做完全相等比较。`report_client` 的报告是 JSON 文本 `{"clientInfo":…,"clientCapabilities":…}`，取自 `req.GetSession().(*mcp.ServerSession).InitializeParams()`。`report_env` 的报告是该环境变量的值。`report_meta` 的报告是请求 `_meta` 的 JSON。 |
 | `fail` | 无 | 返回 `&jsonrpc.Error{Code: FailCode, Message: "upstream failure"}` |
 | `progress` | 无 | 发两次 `notifications/progress`（1/2、2/2），带上请求的 `progressToken`（如果有），返回 `done` |
 | `log` | 无 | 发 `notifications/message`（级别 `info`，数据 `log line`，带 token），返回 `logged` |
@@ -1130,7 +1130,7 @@ Expected: FAIL（未转发的方法返回 method not found 一类的错误）
 | `ping` | `Ping` | 上游腿是旧协议才转发；成功后返回 `next` 的结果 |
 | `logging/setLevel` | `SetLoggingLevel` | 上游腿是旧协议才转发；然后返回 `next` 的结果 |
 
-- 进度 token：转发 `tools/call`、`prompts/get`、`resources/read` 之前，如果参数的 `GetProgressToken()` 非 `nil`，用 `registerToken` 登记（它生成代理自己的 `string` token，记下“代理 token → 原始 token、下游会话、处理函数的 `ctx`”），再用 `SetProgressToken` 换成代理 token；调用返回后执行 `registerToken` 返回的 `release`。`restoreToken` 本任务只定义，Task 8 使用。
+- 进度 token：转发 `tools/call`、`prompts/get`、`resources/read` 之前，如果参数的 `GetProgressToken()` 非 `nil`，用 `registerToken` 登记（它生成代理自己的 `string` token，记下“代理 token → 原始 token、下游会话、处理函数的 `ctx`”），再用 `SetProgressToken` 换成代理 token；调用返回后执行 `registerToken` 返回的 `release`。`restoreToken` 本任务只定义，Task 8 使用：对 `*mcp.ProgressNotificationParams` 读写字段 `ProgressToken`（字段为空时退回 `_meta["progressToken"]`），对其它参数类型读写 `_meta["progressToken"]`；查到登记项后把这两处的值都还原成原始 token。
 
 - [ ] **Step 4: 运行，确认通过**
 
@@ -1288,7 +1288,7 @@ type progressUpdate struct {
 func collectProgress() (*mcp.ClientOptions, <-chan progressUpdate) {
 	ch := make(chan progressUpdate, 16)
 	return &mcp.ClientOptions{ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
-		ch <- progressUpdate{req.Params.GetProgressToken(), req.Params.Progress}
+		ch <- progressUpdate{req.Params.ProgressToken, req.Params.Progress}
 	}}, ch
 }
 
