@@ -252,13 +252,25 @@ func (in *inbound) settle() bool {
 		select {
 		case <-stepped:
 		case <-timer.C:
-			in.mu.Lock()
-			in.forgiven, in.forgivenThrough = target-in.handled, target
-			in.wake()
-			in.mu.Unlock()
-			return false
+			return in.giveUp(target)
 		}
 	}
+}
+
+// giveUp forgives the messages read before target that have not been handled,
+// and wakes the other waiters. It reports whether the counters already reach
+// target instead, as when a completion lands between a waiter's last check
+// and its timer; then nothing is forgiven, and the forgiveness granted
+// otherwise is the shortfall, which is positive.
+func (in *inbound) giveUp(target int) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.handled+in.forgiven >= target {
+		return true
+	}
+	in.forgiven, in.forgivenThrough = target-in.handled, target
+	in.wake()
+	return false
 }
 
 // countingConn hands inbound every request and notification the SDK's read

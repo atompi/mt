@@ -296,6 +296,32 @@ func TestInboundSettleWithdrawsForgivenessACountCannotJustify(t *testing.T) {
 	}
 }
 
+func TestInboundGiveUpRechecksBeforeForgiving(t *testing.T) {
+	in := newInbound()
+	// The counters already reach the target, as when a completion lands
+	// between a waiter's last check and its timer: the waiter is told it
+	// caught up and nothing is forgiven.
+	in.readOne()
+	in.readOne()
+	in.handledOne()
+	in.handledOne()
+	if caughtUp := in.giveUp(2); !caughtUp || in.forgiven != 0 {
+		t.Errorf("giveUp(2) = %v, forgiven %d; want true, 0", caughtUp, in.forgiven)
+	}
+	// Past the target, as when a message read during the wait completed too;
+	// without the re-check the shortfall would be negative.
+	in.readOne()
+	in.handledOne()
+	if caughtUp := in.giveUp(2); !caughtUp || in.forgiven != 0 {
+		t.Errorf("giveUp(2) with handled past it = %v, forgiven %d; want true, 0", caughtUp, in.forgiven)
+	}
+	// Short of the target: exactly the shortfall is forgiven.
+	in.readOne()
+	if in.giveUp(4) || in.forgiven != 1 || in.forgivenThrough != 4 {
+		t.Errorf("giveUp(4) = forgiven %d through %d, want 1 through 4", in.forgiven, in.forgivenThrough)
+	}
+}
+
 func TestRegisterTokenMintsUnguessableTokens(t *testing.T) {
 	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	prefixes := map[string]bool{}
