@@ -1669,7 +1669,7 @@ git commit -m "feat: relay upstream-initiated requests and multi round-trip inpu
 - Test: `internal/bridge/stateless_test.go`
 
 **Interfaces:**
-- Produces: `func (b *Bridge) sharedLink(ctx context.Context) *link`：首次调用时连接共享上游并创建共享的代理 Server，连接失败返回 `nil`；上游退出后下一次调用重建。
+- Produces: `func (b *Bridge) sharedLink() *link`：首次调用时连接共享上游并创建共享的代理 Server，连接失败返回 `nil`；上游退出后下一次调用重建。连接绑定桥的生命周期 ctx，所以没有 ctx 参数。`relayMRTR` 多一个参数：`relayMRTR(ctx, ss *mcp.ServerSession, responses, state, call)`，`ss` 是请求自己的会话。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -1945,16 +1945,25 @@ Expected: FAIL（无状态模式下 `getServer` 仍返回 `nil`，客户端连�
 - [ ] **Step 3: 实现**
 
 - `StreamableHTTPOptions` 加上 `PropagateRequestCancellation: true`，客户端断开响应流时取消才会传到上游（`TestStateless_CancelledCallCancelsUpstream`）。
-- `sharedLink`：用桥上的互斥锁保证同一时刻只有一个 goroutine 在连接。锁内检查已有的共享 `link`：它的上游已退出（`up.Done()` 已关闭）或还不存在，就用 `connectUpstream`（`ctx` 传桥的生命周期 ctx，`ClientOptions` 见下）连接，再 `newLink(b, up.session.InitializeResult())`。`getServer` 在无状态模式下返回 `sharedLink(ctx).srv`，失败时记一条 error 并返回 `nil`。
+- `sharedLink`：用桥上的互斥锁保证同一时刻只有一个 goroutine 在连接。锁内检查已有的共享 `link`：它的上游已退出（`up.Done()` 已关闭）或还不存在，就重建：先建不带代理 Server 的 `link`，用 `connectUpstream`（`ctx` 传桥的生命周期 ctx，`ClientOptions` 见下）连接，再 `l.mountProxy(up.session.InitializeResult())`。`getServer` 在无状态模式下返回 `sharedLink().proxy()`，失败时记一条 error 并返回 `nil`。
 - 无状态模式的上游 `ClientOptions`：`MultiRoundTrip` 按 Global Constraints；身份是 mt 自己的；`Capabilities` 是 `&mcp.ClientCapabilities{}`；不设 `ElicitationHandler`、`CreateMessageHandler`；通知处理器同 Task 8，区别有两处：
   - 列表变更：遍历 `l.srv.Sessions()`，对每个会话调 `NotifyToolListChanged`、`NotifyPromptListChanged`、`NotifyResourceListChanged`。
   - 查不到进度 token 的通知丢弃，并记一条 debug 日志。
 - 订阅引用计数：`SubscribeHandler` 里某 URI 的计数从 0 变 1 时调 `ClientSession.Subscribe`；`UnsubscribeHandler` 里从 1 变 0 时调 `Unsubscribe`。两个处理器都传上游会话的生命周期 `ctx`。
 - `initialize` 在无状态模式下的处理：上游已连接，跳过连接步骤，其余与有状态模式相同。
+- 控制者在本任务实施中补充的几点（裁定见台账）：
+  1. **共享链接不绑定请求的会话。** 无状态下每个请求是一个临时会话，请求处理完就被 SDK 关闭。会话链接的生命周期（`adopt`、`awaitDownstream`、`finish`）会在第一个请求结束时关掉共享上游，所以共享链接不走这条路，由桥负责：上游退出后下一次请求重建；关闭桥时经 `release` 关掉上游并等它退出（`reclaim` 对没有会话的链接直接返回）。
+  2. **“下游是新协议”按请求自己的会话判断。** 共享链接没有 `l.down`，`relayMRTR` 从请求的会话读取协议版本；新协议客户端照旧拿到“需要输入”的结果并自己重试。
+  3. **链接先于代理 Server 存在。** 上游客户端的通知处理器是链接的方法，连接前就得有链接；代理 Server 的身份要等上游连上才知道。所以 `newLink` 拆出 `mountProxy`，`l.server` 经 `proxy()` 加锁读取。上游连上之后、Server 挂载之前，处理器已经可能运行：需要 Server 的两个处理器（资源更新、列表变更）此时判空并丢弃通知，记一条 debug 日志。评审把未判空的版本报为重要问题，修复在提交 60b95dc。
+  4. **上游退出后关闭共享链接上的全部会话。** 它们挂在再也不会有消息的监听流上；关掉之后流结束，客户端才会重新订阅。
+  5. **列表变更按会话并行通知。** 每个会话一个 goroutine，10 秒上限，不等待，免得一个卡住的下游监听流堵住上游客户端处理后续通知。
+  6. **订阅引用计数按资源 URI 计数**，放在链接自己的 `subMu` 下，并且跨上游的 `Subscribe`/`Unsubscribe` 调用持有，保证一进一出成对。
+  7. **已知限制：监听流不跨上游重启。** 重建后的链接是一个新的代理 Server，旧的监听在上游退出时结束。SDK 客户端会在下次 `Subscribe` 时重新打开资源监听，但不会重开连接时建立的列表变更监听，客户端要重连才能再次收到列表变更通知。
+  8. **测试。** Step 1 的 `RejectsLegacyClients`、`AuthRunsBeforeTheModeCheck`、`TestStateful_DualEraClientFallsBackToInitialize` 在实现之前就能通过。本任务另加了三条：关闭桥后不留上游进程；上游退出后旧的监听流被结束；Server 挂载之前到达的通知被丢弃。
 
 - [ ] **Step 4: 运行，确认通过**
 
-Run: `go test -race ./internal/bridge/`
+Run: `CGO_ENABLED=1 go test -race -count=1 ./...`
 Expected: PASS
 
 - [ ] **Step 5: 提交**
