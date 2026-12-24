@@ -755,11 +755,26 @@ type testEnv struct {
 	Token  string
 	PidDir string
 	Logs   *bytes.Buffer
+	b      *Bridge // 让 Task 7 的测试能观察桥内部的登记表
 	stopFn func() error
 }
 
 func (e *testEnv) livePIDs() []int { return testutil.LivePIDs(e.PidDir) }
 func (e *testEnv) stop() error     { return e.stopFn() }
+
+// lockedWriter serializes writes to w: the bridge logger and the upstream's
+// prefixed stderr share one buffer in tests, and bytes.Buffer is not safe
+// for concurrent use.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
 
 // startBridge runs one bridge whose upstream is the fixture with the given behavior.
 func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Options)) *testEnv {
@@ -767,9 +782,10 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 	pidDir := t.TempDir()
 	cmd, args, env := testutil.Command(behavior, pidDir)
 	logs := &bytes.Buffer{}
+	out := &lockedWriter{w: logs}
 	opts := &Options{
-		Logger:         slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Stderr:         logs,
+		Logger:         slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Stderr:         out,
 		ConnectTimeout: 10 * time.Second,
 	}
 	if tune != nil {
@@ -783,9 +799,13 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- b.Serve(ctx) }()
-	stop := func() error { cancel(); return <-done }
+	done := make(chan struct{}) // closed rather than buffered: stop() and the cleanup both wait on it
+	var serveErr error
+	go func() {
+		serveErr = b.Serve(ctx)
+		close(done)
+	}()
+	stop := func() error { cancel(); <-done; return serveErr }
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -794,7 +814,7 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 			t.Error("the bridge did not stop")
 		}
 	})
-	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, stopFn: stop}
+	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, b: b, stopFn: stop}
 }
 
 func hasTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string) bool {
@@ -963,7 +983,7 @@ Expected: FAIL，编译错误 `undefined: New`
   6. 启动一个 goroutine 等待任一方向结束：下游会话结束就 `Close` 上游，上游退出就 `Close` 下游会话。
 - 这一步构造 `ClientOptions` 的规则：`MultiRoundTrip` 按 Global Constraints；`Implementation` 用下游的 `ClientInfo`（为 `nil` 时用 mt 自己的身份）；`Capabilities` 由下游的 `Capabilities` 映射，只带 `Experimental`、`Extensions`、`Sampling`、`Elicitation`、`RootsV2` 五个字段；下游声明了 `Elicitation` 才设 `ElicitationHandler`，声明了 `Sampling` 才设 `CreateMessageHandler`（本任务先设成返回错误的空实现，Task 9 接上真正的转发）。
 - 转发 `tools/list`、`tools/call`：上游未连接时返回错误；把 `_meta` 里的 `mcp.MetaKeyProtocolVersion` 删掉；用处理函数的 `ctx` 调 `ClientSession` 的同名方法，结果和错误原样返回。`tools/call` 的参数类型是 `*mcp.CallToolParamsRaw`，要转成 `*mcp.CallToolParams`，带上 `InputResponses` 和 `RequestState`；`Arguments` 为空或是字面量 `null` 时留成 Go 的 `nil`，SDK 会自动发空对象。
-- Debug 级别记一条请求日志：方法和工具名（或提示词名、资源 URI）。不记参数。
+- Debug 级别记一条请求日志：方法和工具名（或提示词名、资源 URI）。方法记在属性 `method` 下，名称记在属性 `name` 下，Task 11 的测试按 `method=tools/call` 和 `name=echo` 断言。不记参数。
 
 - [ ] **Step 4: 运行，确认通过**
 
@@ -1163,7 +1183,27 @@ git commit -m "feat: forward prompts, resources, completion and request metadata
 
 - [ ] **Step 1: 写失败的测试**
 
-`internal/bridge/lifecycle_test.go`（`connectLegacy`、`post`、`mustRequest`、`initializeBody` 沿用 Task 5 的 `bridge_test.go`）：
+`internal/bridge/lifecycle_test.go`（`connectLegacy`、`post`、`mustRequest`、`initializeBody` 沿用 Task 5 的 `bridge_test.go`）。先补一个辅助函数：
+
+```go
+// waitForLinks polls until the bridge holds want registered links.
+func waitForLinks(t *testing.T, env *testEnv, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		env.b.mu.Lock()
+		got := len(env.b.links)
+		env.b.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("registered links = %d, want %d", got, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+```
 
 ```go
 func TestStateful_OneProcessPerSession(t *testing.T) {
@@ -1214,8 +1254,9 @@ func TestStateful_ShutdownStopsEveryUpstream(t *testing.T) {
 func TestStateful_FailedFirstPostLeavesNothingBehind(t *testing.T) {
 	env := startBridge(t, testutil.Legacy, false, nil)
 	ctx := context.Background()
-	// The SDK does not reject requests that arrive before initialize; it dispatches them and
-	// closes the uninitialized session afterwards. The bridge must answer with a JSON-RPC error.
+	// The SDK rejects a call that arrives before initialize before the proxy's middleware
+	// runs: the answer is an SSE response carrying a JSON-RPC error, and the session is
+	// closed afterwards because it never initialized.
 	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
 	raw, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(raw), `"error"`) {
@@ -1235,7 +1276,12 @@ func TestStateful_ClientGivingUpDuringFirstConnectLeavesNoProcess(t *testing.T) 
 	if _, err := http.DefaultClient.Do(mustRequest(t, ctx, env, initializeBody, nil)); err == nil {
 		t.Fatal("the request should have been abandoned")
 	}
-	testutil.WaitLivePIDs(t, env.PidDir, 0) // the connect finishes, then the process is closed
+	// The connect runs to completion on the bridge: the probe process is killed at the
+	// timeout and a fresh legacy process takes over, milliseconds apart. Waiting only for
+	// zero processes can land in that gap, so first wait for the abandoned session to be
+	// reclaimed, which also proves the era was remembered.
+	waitForLinks(t, env, 0)
+	testutil.WaitLivePIDs(t, env.PidDir, 0)
 	start := time.Now()
 	cs := connectLegacy(t, env, nil)
 	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
