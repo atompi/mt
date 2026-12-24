@@ -343,3 +343,28 @@ func TestLink_SetUpstreamRefusesAFinishedLink(t *testing.T) {
 		t.Errorf("an upstream refused by a finished link was logged:\n%s", logs.String())
 	}
 }
+
+// An initialize whose upstream cannot start fails the client, is logged with
+// the cause, and leaves neither a process nor a link behind.
+func TestStateful_InitializeWhoseUpstreamCannotStartLeavesNothingBehind(t *testing.T) {
+	env := startBridge(t, testutil.Dead, false, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, _, err := testutil.ConnectLegacy(ctx, env.URL, env.Token, nil); err == nil {
+		t.Fatal("a session whose upstream cannot start must not connect")
+	}
+	waitForLinks(t, env, 0)
+	if err := env.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if pids := testutil.LivePIDs(env.PidDir); len(pids) != 0 {
+		t.Errorf("upstream processes left behind: %v", pids)
+	}
+	logs := env.Logs.String()
+	if n := strings.Count(logs, "upstream connect failed"); n != 1 || !strings.Contains(logs, "error=") {
+		t.Errorf("the failed connect was not logged once with its cause (%d lines):\n%s", n, logs)
+	}
+	if strings.Contains(logs, "upstream process started") {
+		t.Errorf("an upstream that never served was logged as started:\n%s", logs)
+	}
+}
