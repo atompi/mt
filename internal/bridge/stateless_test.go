@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -408,5 +409,79 @@ func TestStateless_FailedSharedConnectIsLoggedOnceWithTheCause(t *testing.T) {
 	}
 	if !strings.Contains(logs, "connect failed") || !strings.Contains(logs, "error=") {
 		t.Errorf("the failure was logged without its cause:\n%s", logs)
+	}
+}
+
+// Many tokened calls at once on the shared link. Every call waits on one
+// connection's counters before its response goes on, so this is the settle
+// barrier under concurrency: each client's progress notifications must come
+// back, in order, with its own token on its own request's stream, whatever
+// the other clients' calls are doing to the counters in the meantime.
+func TestStateless_ConcurrentTokenedCallsOnTheSharedLink(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	const clients, calls = 4, 5
+	type observed struct {
+		client int
+		tokens []any
+		steps  []float64
+		err    error
+	}
+	results := make(chan observed, clients)
+	var wg sync.WaitGroup
+	for c := range clients {
+		copts, updates := collectProgress()
+		cs := connectModern(t, env, copts)
+		defer cs.Close()
+		wg.Go(func() {
+			obs := observed{client: c}
+			for i := range calls {
+				token := fmt.Sprintf("tok-%d-%d", c, i)
+				res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": token}})
+				if err != nil {
+					obs.err = err
+					break
+				}
+				if res == nil || len(res.Content) == 0 || res.Content[0].(*mcp.TextContent).Text != "done" {
+					obs.err = fmt.Errorf("call %d returned %+v", i, res)
+					break
+				}
+				for range 2 {
+					select {
+					case u := <-updates:
+						obs.tokens = append(obs.tokens, u.token)
+						obs.steps = append(obs.steps, u.progress)
+					case <-time.After(5 * time.Second):
+						obs.err = fmt.Errorf("call %d: a progress notification never arrived", i)
+					}
+					if obs.err != nil {
+						break
+					}
+				}
+			}
+			results <- obs
+		})
+	}
+	wg.Wait()
+	close(results)
+	seen := 0
+	for obs := range results {
+		seen++
+		if obs.err != nil {
+			t.Errorf("client %d: %v", obs.client, obs.err)
+			continue
+		}
+		if len(obs.tokens) != 2*calls {
+			t.Errorf("client %d saw %d notifications, want %d", obs.client, len(obs.tokens), 2*calls)
+			continue
+		}
+		for i := range calls {
+			want := fmt.Sprintf("tok-%d-%d", obs.client, i)
+			if obs.tokens[2*i] != want || obs.steps[2*i] != 1 || obs.tokens[2*i+1] != want || obs.steps[2*i+1] != 2 {
+				t.Errorf("client %d: call %d's notifications = %v %v, want token %s with progress 1 then 2", obs.client, i, obs.tokens[2*i:2*i+2], obs.steps[2*i:2*i+2], want)
+			}
+		}
+	}
+	if seen != clients {
+		t.Errorf("%d clients reported, want %d", seen, clients)
 	}
 }
