@@ -144,9 +144,9 @@ mcps:
   - 有状态模式设 `SessionTimeout` 为 1 小时（见 5.7）。
   - 无状态模式设 `PropagateRequestCancellation` 为 `true`。规范要求服务端把客户端断开响应流当作取消该请求，而 SDK 这一项默认是关的。
   - 其余保持默认：响应默认 SSE、SSE 保活默认、请求体上限默认 4 MiB、SDK 自带的 localhost Host 头校验保留。
-- `http.Server` 设置合理的 `ReadHeaderTimeout`。
+- `http.Server` 设置合理的 `ReadHeaderTimeout`（10 秒）和 `IdleTimeout`（2 分钟）。`IdleTimeout` 只作用于请求之间空闲的 keep-alive 连接：`net/http` 只在连接进入空闲状态后才设读超时，请求流进行中的连接是活跃连接，不受影响。没有它，未鉴权的客户端可以无限期持有空闲连接。
 
-**模式检查**：拒绝不属于本模式的请求。SDK 自己的处理器在这一点上不够干净，所以 mt 在它外面加一层判断。两种检查都发生在 token 鉴权之后。
+**模式检查**：拒绝不属于本模式的请求。SDK 自己的处理器在这一点上不够干净，所以 mt 在它外面加一层判断。两种检查都发生在 token 鉴权之后，都不读请求体。
 
 - **无状态桥**：`MCP-Protocol-Version` 请求头缺失，或早于 2026-07-28 → 返回 400。响应体是一个 JSON-RPC 错误：
   - 错误码 -32022（`UnsupportedProtocolVersion`）。
@@ -154,15 +154,17 @@ mcps:
   - `data.requested` 是请求声明的版本。没带请求头时按 2025-03-26。
   - `id` 为 `null`。
   - 消息里说明这座桥是无状态的，要服务旧协议客户端需要把 `stateless` 设为 `false`。
-- **有状态桥**：`Mcp-Method` 请求头是 `server/discover` → 返回 400，响应体是纯文本，说明这座桥只服务旧协议版本。
+- **有状态桥**：`Mcp-Method` 请求头是 `server/discover`（双代客户端的探测），或 `MCP-Protocol-Version` 请求头不早于 2026-07-28（跳过探测的现代客户端）→ 返回 400，响应体是纯文本，说明这座桥只服务旧协议版本，要服务 2026-07-28 客户端需要把 `stateless` 设为 `true`。
 
-两种拒绝都不记日志（日志清单见 5.9，只有鉴权失败记 warn），被拒绝的请求也不会启动上游进程。排查“客户端连不上”时，先看客户端收到的 400 响应体。
+两种拒绝都不记日志（日志清单见 5.9，只有鉴权失败记 warn），被拒绝的请求也不会启动上游进程，有状态桥也不会为它建立链接。排查“客户端连不上”时，先看客户端收到的 400 响应体。
+
+mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一个 -32022 的 JSON-RPC 错误，消息里提示设置 `StreamableHTTPOptions.Stateless`，那是 mt 的用户设不了的选项；它还会为此记一条 warn，并且先为这个请求建一个会话和链接。**残留情形**：请求头里没有现代版本、只在请求体 `_meta` 里声明了 `protocolVersion` 的请求，mt 不读请求体，看不到它，仍由 SDK 拒绝：400 -32022 加一条 warn（SDK 还会先要求 `MCP-Protocol-Version` 头与之一致）。有状态桥的合法客户端是旧协议的，不会这样发。
 
 为什么不让 SDK 自己处理这两件事：
 
 - 无状态处理器其实会容忍旧协议客户端，但每个请求都是用完即关的临时会话。旧协议客户端的 `resources/subscribe` 会得到成功应答，却永远收不到更新，因为既没有会话也没有 GET 流。会话关闭时 SDK 只清自己的登记表，不调 `UnsubscribeHandler`，上游订阅永远不释放。无状态连接上服务端也不能向客户端发请求，上游的提问、采样、根目录请求都到不了客户端。明确的错误好过让客户端在半可用的状态里碰壁。
 - 有状态处理器对 `server/discover` 网开一面，交给默认处理器应答。而此时还没有会话和上游，应答里的能力只能是占位值，等于伪造能力。规范对“旧服务端”的规定就是返回一个不带现代 JSON-RPC 错误体的 4xx，双代客户端据此回退到 `initialize`，纯文本 400 正是这个形状。
-- 没带 `Mcp-Method` 头的 `server/discover`（不合规的客户端）会落到 SDK 默认处理器，得到只含旧协议版本的版本列表和空的能力（见 5.5 的占位值）。
+- 没带 `Mcp-Method` 头的 `server/discover` 到不了代理的中间件：不带现代 `_meta` 时，SDK 在自己的方法门里就以 -32601 拒绝它（这道门在中间件之前）；带现代 `_meta` 就要求带 `MCP-Protocol-Version` 头，而那样的请求头已被上面的检查拦下。所以有状态桥上代理从不转发 `server/discover`，这条转发只在无状态桥上发生（见 5.5）。
 
 **token 鉴权**：
 
@@ -189,7 +191,7 @@ mcps:
 3. 第 2 步成功后，在这个桥内记住“该上游需要直接走旧协议”，之后的连接跳过第 1 步。规范也建议把代际判断结果缓存到进程生命周期结束。
 4. 两步都失败则报错，错误信息包含两步各自的原因。
 
-**超时**：每次连接尝试（进程启动加握手或探测）最多 60 秒，超时后终止该子进程。
+**超时**：每次连接尝试（进程启动加握手或探测）最多 60 秒。超时后 mt SIGKILL 该子进程，并取消这次连接自己的 ctx（从桥的 ctx 派生，连接存续期间一直有效），SDK 的 `Connect` 于是放弃握手、走完它自己的关闭序列才返回；若超时是因为桥本身在关闭，则照旧报告连接本身的错误，不再换进程重试旧协议。mt 给 `exec.Cmd` 设 `WaitDelay`（5 秒）：子进程退出后若有孙进程继承了 stdio 管道并继续存活，`cmd.Wait` 最多等这么久就关闭 mt 这一端的管道，SDK 的关闭序列随之返回，而不是在三次等待后以 unresponsive subprocess 收场；stderr 的拷贝 goroutine 也随之结束，不会与退出时补写残行的 `flushPartial` 并发。
 
 **连接绑定在桥的 ctx 上**，不绑定触发它的那个 HTTP 请求：
 
@@ -243,7 +245,7 @@ mcps:
 | `resources/read` | `ReadResource` |
 | `completion/complete` | `Complete` |
 
-- `server/discover` 只在上游腿是新协议时转发，否则交给 SDK 默认处理器。无状态桥上上游已连接，总是转发；有状态桥上带 `Mcp-Method` 头的 `server/discover` 已在 5.3 被拒绝，这里只剩没带头的情形。
+- `server/discover` 只在上游腿是新协议时转发，否则交给 SDK 默认处理器。无状态桥上上游已连接，SDK 客户端的探测又总是带 `Mcp-Method` 头，所以总是转发；有状态桥上 `server/discover` 到不了中间件（见 5.3），这个分支在有状态桥上不会执行。
 - `tools/call` 到达中间件时的参数类型是 `CallToolParamsRaw`，要转成 `CallToolParams` 再调用上游。`arguments` 原样传递，`inputResponses` 和 `requestState` 也原样带上，这是 MRTR 重试能到达上游的关键。
 
 **多轮请求（旧协议客户端）**：SDK 自带的 MRTR 中间件在这里帮不上忙。它是 `NewServer` 时装上的，位于代理后来添加的中间件内侧，而转发在代理的中间件里完成，不会经过它。所以对旧协议会话，代理自己完成这个循环：上游返回“需要输入”的结果时，按 `inputRequests` 逐个调用 `ServerSession.Elicit`、`CreateMessage` 或 `ListRoots`，把答复放进 `inputResponses`、把 `requestState` 原样带回，重新转发。最多重试 10 次，与 SDK 的上限一致。做法参照 SDK 的 `serverMultiRoundTripMiddleware`（`mcp/mrtr.go:138-220`）。新协议客户端不需要这一步，结果原样返回，由客户端自己重试。
@@ -251,7 +253,7 @@ mcps:
 实施中补充的两点（任务 9）：
 
 - 循环的第一轮就是下游自己的请求，连同它带来的 `inputResponses` 和 `requestState`。新协议客户端自己重试时正是带着这两个字段，丢了它们上游就会反复重新提问。
-- 有状态桥上只有旧协议会话：SDK 的有状态 HTTP 处理器对带 `_meta.protocolVersion` 或新版本请求头的请求一律回 400（-32022），`server/discover` 除外。所以“新协议客户端自己重试”只出现在无状态桥上。结果只报“需要输入”却既没有请求也没有状态时，是上游过载，代理回错误。
+- 有状态桥上只有旧协议会话：带新版本请求头的请求被 mt 的模式检查拒绝（见 5.3），只在 `_meta` 里带 `protocolVersion` 的请求被 SDK 拒绝。所以“新协议客户端自己重试”只出现在无状态桥上。结果只报“需要输入”却既没有请求也没有状态时，是上游过载，代理回错误。
 
 **透传规则**：
 
@@ -311,6 +313,8 @@ mcps:
 - 两个方向任一结束都要关闭另一方向：
   - 会话结束 → `ClientSession.Close()`。SDK 的实现是关 stdin、等待、SIGTERM、等待、SIGKILL。
   - 上游退出 → `ServerSession.Close()`。客户端下次请求会得到 404，重新 `initialize` 会得到新进程。
+- **链接的拆除先取消它在途的全部调用，两个方向都取消**：转发的请求（含多轮请求的每一轮）、上游发起的提问、采样、根目录请求，都跑在链接登记的、随链接结束而取消的 ctx 下；链接一旦开始结束，新的调用拿到的是已取消的 ctx。原因是 SDK 的 `Close` 先等在途的处理函数返回再关连接，而转发请求的处理函数等上游，上游的请求等下游答复，下游连接又要等排空后才关闭，关停时这几者会围成一个环。取消让每个处理函数返回，SDK 的关闭序列随即运行并终止上游进程；`Serve` 等到上游进程退出才返回。链接由哪一端结束做法都一样：客户端 DELETE（mt 在把 DELETE 交给 SDK 之前先取消该会话链接的调用，因为 SDK 应答 DELETE 的方式就是关闭会话，同样要排空在途处理函数）、空闲超时、上游退出、mt 关闭。
+- **绑定上游与链接结束的竞争**：`initialize` 连接上游期间会话可能已经结束。`finish` 在快照里标记链接已结束，`setUpstream` 拒绝把上游绑到已结束的链接，`initialize` 随即关闭这个上游并返回错误；这个上游既没有启动日志也没有退出日志，因为它从未属于这个链接。启动日志在绑定时的同一把锁下写入，不会晚于同一个上游的退出日志。
 - 实现：每个会话一个 goroutine，同时等 `ServerSession.Wait()` 和 `ClientSession.Wait()`，先返回的触发另一方向关闭。上游还在连接中时会话就结束的情形，见 5.4。
 - 空闲超时取 1 小时是因为 SDK 的空闲计时只看 POST：只挂着 GET 流的客户端也算空闲。时间太短会让长时间闲置的活跃客户端丢失会话。
 - mt 关闭时关闭所有下游会话，进而回收上游进程。
@@ -341,7 +345,7 @@ mcps:
 - `slog` 文本格式，输出到 stderr。
 - Info 级别：桥启动（名称、监听地址、模式）；上游进程启动和退出（名称、pid、退出状态）；鉴权失败。
 - Debug 级别（`--debug` 开启）：每个下游请求的方法和名称，在转发中间件里记录。不用 SDK 的 `OnRequestSummary` 回调，因为它只给方法和请求 ID，没有工具名。
-- SDK 自己的会话日志也在 Info 级别：`NewStreamableHTTPHandler` 通过 `StreamableHTTPOptions.Logger` 用桥的 logger 记 `server connecting`、`server session connected`、`session initialized`、`client log level set`、`server session disconnected`，不带 `bridge` 属性。有状态模式每个会话四五条，无状态模式每个请求两三条（会话 ID 为空串）。上面的清单没有列它们；要降级得给 SDK 传一个把 Info 映射成 Debug 的 handler，本次没有做。
+- SDK 自己的记录（`server connecting`、`server session connected`、`session initialized`、`client log level set`、`server session disconnected`，以及 `resource updated notification sent` 等）在 Debug 级别：mt 交给 SDK（HTTP 处理器、代理 Server、上游客户端）的 logger 把 Warn 以下的记录降为 Debug，所以它们只在 `--debug` 下出现；Warn 及以上保持原级别。mt 自己的日志不经过这个 logger，级别不变。不用 SDK 的 `MCPGODEBUG=demotesessionlifecyclelog`，那不是给发布二进制用的开关。
 - 永远不记录：token、工具参数、请求体。
 - 配置文件对其它用户可读时输出一条 warn，不阻止启动。
 - 收到 SIGINT 或 SIGTERM：停止接受新连接（带超时的 `Shutdown`），关闭所有下游会话和上游进程，然后退出。
@@ -373,7 +377,11 @@ mcps:
 - 只支持静态 bearer token。需要 OAuth 的客户端连不上。
 - mt 被 SIGKILL 时子进程可能残留。
 - 上游的日志通知（`notifications/message`）只在“有状态桥 + 仅旧协议上游”时能到客户端（走会话的独立流，有测试）。有状态桥配双代上游时，旧协议客户端的 `logging/setLevel` 到不了新协议腿（见 5.5）；无状态桥上，这类通知不引用进度 token，只能丢弃（见 5.6）。
-- 协议代际不匹配的客户端只在 HTTP 层得到 400，mt 不为这次拒绝记日志；日志里的 warn 只来自鉴权失败（见 5.3）。
+- 协议代际不匹配的客户端只在 HTTP 层得到 400，mt 不为这次拒绝记日志；日志里的 warn 只来自鉴权失败（见 5.3）。唯一的例外是只在请求体 `_meta` 里声明现代版本的请求，mt 看不到它，由 SDK 拒绝并记一条 warn。
+- 空闲超时只在没有 POST 在途时才会触发（SDK 在 POST 进行期间暂停计时），所以有请求在途时不会遇到 5.7 说的排空问题。残留情形：上游在没有请求在途时主动发起提问、采样或根目录请求，而客户端一直不答复，此时 SDK 的空闲超时关闭会阻塞到那次调用返回；mt 没有公开接口能观察到 SDK 的关闭已经开始。
+- 没有对每座桥的并发会话数或上游进程数的上限，token 是唯一的门槛：持有 token 的客户端可以用大量会话耗尽主机的资源（有状态模式每个会话一个进程）。
+- 鉴权失败的 warn 不限速：没有 token 的攻击者可以让日志快速增长。
+- 同机反向代理如果原样保留 `Host` 头，会被 SDK 的 loopback 保护回 403（设计第 6 节保留这项保护）。这样的代理必须改写 `Host`。
 
 ## 8. 留给实施者的决定
 
@@ -404,7 +412,7 @@ mcps:
 模式检查：
 
 - 无状态桥上，旧协议客户端的 `initialize` 和不带现代版本头的请求得到 400 和 -32022 错误，并且被拒绝的请求不会启动上游进程。
-- 有状态桥上，`server/discover` 得到 400 纯文本；双代客户端随后能通过 `initialize` 连上。
+- 有状态桥上，`server/discover` 得到 400 纯文本；双代客户端随后能通过 `initialize` 连上。带现代版本请求头的其它请求同样得到 mt 的 400 纯文本，不记日志、不启动上游、不建立链接。
 
 中继（两种模式各测一遍）：
 
@@ -430,7 +438,7 @@ mcps:
 - 有状态模式：每个会话一个上游进程；DELETE、空闲超时、上游崩溃都会回收进程；上游崩溃后客户端的下一个请求得到 404。
 - 无状态模式：多个并发请求只启动一个上游进程；上游退出后下一个请求自动重启；最后一个订阅者离开后上游收到退订。
 
-关闭：mt 收到 SIGTERM 后没有残留的子进程。
+关闭：mt 收到 SIGTERM 后没有残留的子进程，有工具调用或提问在途时也一样，且 `Serve` 等到上游退出才返回；客户端 DELETE 时有调用在途也一样。
 
 除了自动化测试，还要用真实的 `npx` 类 stdio server 和一个真实的 HTTP MCP 客户端做一次端到端联调，两种模式各一遍。联调已于 2026-12-25 完成，记录见第 11 节。
 
@@ -503,7 +511,7 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 **联调中发现的与设计不一致之处。**
 
 - 鉴权失败的 warn 没有桥名（只有 `component=bridge` 和客户端地址），与 5.3 不符：两个桥的 warn 分不清是哪个端口被探测。已修复（c556825）：`bearerAuth` 多一个桥名参数，补了单元测试。
-- SDK 的会话日志以 Info 级别出现在 mt 的 stderr 里，5.9 的清单没有列，无状态模式下每个请求两三行。已写进 5.9；没有降级，那是设计决定。
+- SDK 的会话日志以 Info 级别出现在 mt 的 stderr 里，5.9 的清单没有列，无状态模式下每个请求两三行。已写进 5.9；联调时没有降级，终审修复中已降为 Debug（见 5.9）。
 - 上游的日志通知到不了客户端：双代上游经有状态桥时，旧协议客户端的 `logging/setLevel` 到不了新协议腿；无状态桥上日志通知不引用进度 token，只能丢弃。已写进 5.5、5.6、5.8 和第 7 节。
 - 新协议的 `tools/call` 必须带 `Mcp-Name` 头，否则 SDK 回 400 -32020（`missing required Mcp-Name header`）。手造新协议客户端时要注意；Inspector 自己会带。
 
@@ -542,4 +550,8 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 - `mcp/client.go:1211-1227`：`ListTools` 的缓存和无效工具过滤。
 - `mcp/client.go:1396-1432`、`mcp/client.go:1477-1500`：`Subscribe` 在新协议腿上非阻塞且对同一 URI 幂等；`Unsubscribe` 取消该 URI 的上游监听。
 - `mcp/client.go:87-208`：`ClientOptions` 的处理器与能力推断规则。
-- `mcp/cmd.go:20-51`、`mcp/cmd.go:73-111`：`CommandTransport` 与关闭序列。
+- `mcp/cmd.go:20-51`、`mcp/cmd.go:73-111`：`CommandTransport` 与关闭序列；关闭序列等待 `cmd.Wait`，所以 `WaitDelay` 能约束孙进程持有管道的情形（`os/exec` 的 `Wait` 在 `WaitDelay` 到期后关闭 mt 这一端的管道，包括 `StdoutPipe` 的读端，SDK 的读循环随之解除阻塞）。
+- `internal/jsonrpc2/conn.go:534-537`、`conn.go:82-130`：`Connection.Close` 只置位并等待连接空闲；在途的处理函数计入空闲判定，而它们的 ctx 不会因 `Close` 被取消。
+- `mcp/transport.go:296-345`：向上的调用只在收到响应、读循环停止或调用方 ctx 取消时退役；调用方 ctx 取消时 SDK 自己补发 `notifications/cancelled`。
+- `mcp/streamable.go:646-649`：SDK 应答 DELETE 的方式是同步调用 `ServerSession.Close`，也就是排空在途处理函数；`mcp/streamable.go:91-125`：会话空闲计时在 POST 进行期间暂停。
+- `mcp/server.go:2203-2330`：`ServerSession.handle` 在 `handleReceive`（中间件链）之前执行自己的方法门，不带现代 `_meta` 的 `server/discover` 在这里以 -32601 被拒绝，到不了中间件。

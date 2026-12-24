@@ -19,7 +19,7 @@
 - 鉴权：`Authorization: Bearer <token>`，`Bearer` 大小写不敏感。比较方式是先用 `crypto/sha256` 摘要，再 `subtle.ConstantTimeCompare`。失败返回 401，带 `WWW-Authenticate: Bearer realm="mt"`；请求带了 token 但不对时追加 `, error="invalid_token"`。鉴权在读请求体之前完成。
 - 模式检查（在鉴权之后）：
   - 无状态桥：`MCP-Protocol-Version` 缺失或早于 `2026-07-28` → 400，响应体是 JSON-RPC 错误，`error.code` 为 `mcp.CodeUnsupportedProtocolVersion`（-32022），`error.data` 为 `mcp.UnsupportedProtocolVersionData{Supported: []string{"2026-07-28"}, Requested: <请求头，缺失时 "2025-03-26">}`，`id` 为 `null`，消息里说明这座桥是无状态的。
-  - 有状态桥：`Mcp-Method` 请求头为 `server/discover` → 400，纯文本，说明这座桥只服务旧协议版本。
+  - 有状态桥：`Mcp-Method` 请求头为 `server/discover`，或 `MCP-Protocol-Version` 请求头不早于 2026-07-28 → 400，纯文本，说明这座桥只服务旧协议版本。（终审修复补：后一个条件是补上的，原先这种请求交给 SDK 回 -32022 并记一条 warn。）
 - HTTP 处理链从外到内：`bearerAuth` → `checkMode` → `http.NewCrossOriginProtection().Handler(...)` → `mcp.NewStreamableHTTPHandler(getServer, opts)`。不要设置 `DisableLocalhostProtection`。
 - `StreamableHTTPOptions`：`Stateless` 取自配置；有状态模式设 `SessionTimeout`；无状态模式设 `PropagateRequestCancellation: true`（规范要求把客户端断开响应流当作取消，SDK 这一项默认是关的）；其余默认。
 - 上游连接：先按默认方式 `Client.Connect`（SDK 会先探测 `server/discover`）；超时则终止子进程，换新子进程用 `&mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"}` 重试；重试成功后在本桥内记住。连接超时默认 60 秒，有状态会话空闲超时默认 1 小时，都是常量，通过 `Options` 可替换。连接操作绑定桥的 ctx，不绑定 HTTP 请求的 ctx。
@@ -216,7 +216,7 @@ git commit -m "feat: load bridge configuration from strict YAML"
   - `const EnvBehavior = "MT_TEST_UPSTREAM"`、`const EnvPiddir = "MT_TEST_UPSTREAM_PIDDIR"`
   - 行为常量：`Dual = "dual"`、`Legacy = "legacy"`、`Modern = "modern"`、`Silent = "silent"`、`Dead = "dead"`
   - 固定值：`ServerName = "test-upstream"`、`ServerVersion = "1.2.3"`、`Instructions = "test instructions"`、`SilentServerName = "silent-upstream"`、`ClientName = "test-client"`、`ResourceURI = "test://doc"`、`DocBody = "doc body"`、`FailCode int64 = 4242`
-  - `var ToolNames = []string{"add_tool", "crash", "echo", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "slow", "touch"}`
+  - `var ToolNames = []string{"add_tool", "crash", "echo", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "slow", "touch"}`（终审时已是 16 个：任务 9 加了 `elicit_forever`、`shed`，终审修复加了 `add_prompt`、`add_resource`。）
   - `func Command(behavior, piddir string) (cmd string, args []string, env []map[string]string)`：把当前测试二进制当作上游，`env` 是两个单项映射。
   - `func Transport(behavior, piddir string) *mcp.CommandTransport`：直接连上游用的 stdio 传输。
   - `func IsHelper() bool`、`func RunHelper() error`：`RunHelper` 在标准输入关闭前不返回。
@@ -707,7 +707,7 @@ Expected: FAIL，编译错误 `undefined: connectUpstream`
   2. 否则按默认方式连接（`ClientSessionOptions` 传 `nil`，SDK 先探测 `server/discover`）。
   3. 第 2 步超时 → 终止这个子进程，换新子进程按旧协议连接；成功后 `memo` 记为固定旧协议。
   4. 两步都失败 → 用 `errors.Join` 合并两个错误返回。
-- 每次尝试：新建 `exec.Cmd`，`Env` 为 `os.Environ()` 加 `cfg.EnvList()`，`Stderr` 是按行加 `[<name>] ` 前缀的 writer（写到 `stderr` 参数）。`client.Connect` 放在 goroutine 里，用 `time.After(timeout)` 和它的结果做 `select`。超时就 `cmd.Process.Kill()`，再等 `Connect` 返回，按 `ErrConnectTimeout` 处理。`clientOpts` 为 `nil` 时用只有身份的默认值。
+- 每次尝试：新建 `exec.Cmd`，`Env` 为 `os.Environ()` 加 `cfg.EnvList()`，`Stderr` 是按行加 `[<name>] ` 前缀的 writer（写到 `stderr` 参数）。`client.Connect` 放在 goroutine 里，用 `time.After(timeout)` 和它的结果做 `select`。超时就 `cmd.Process.Kill()`，再等 `Connect` 返回，按 `ErrConnectTimeout` 处理。`clientOpts` 为 `nil` 时用只有身份的默认值。（终审修复改：计时器用完即 `Stop`；`cmd.WaitDelay` 设为 5 秒；`Connect` 跑在从 `ctx` 派生的可取消 ctx 下，超时路径在 `Kill` 之后取消它，让 `Connect` 走完 SDK 的关闭序列才返回，连接结束后由 `await` 释放；桥的 ctx 已结束时报告连接本身的错误而不是 `ErrConnectTimeout`。）
 - `Legacy()`：`session.InitializeResult().ProtocolVersion < "2026-07-28"`。
 - 一个 goroutine 调 `session.Wait()`，结束时记录返回值并关闭 `Done()`。
 - `Close()`：`session.Close()`，它负责关 stdin、SIGTERM、SIGKILL 的整个序列。
@@ -738,7 +738,7 @@ git commit -m "feat: connect to stdio upstreams with protocol era detection"
   - `type Options struct { Logger *slog.Logger; Stderr io.Writer; ConnectTimeout time.Duration; SessionTimeout time.Duration }`（零值取默认：`slog.Default()`、`os.Stderr`、60 秒、1 小时）
   - `func New(cfg config.Bridge, opts *Options) (*Bridge, error)`
   - `func (b *Bridge) Listen() error`、`func (b *Bridge) Addr() string`、`func (b *Bridge) Serve(ctx context.Context) error`（ctx 结束后回收全部上游并返回 `nil`）
-  - `type link struct`：一个代理 Server 加它对应的上游和下游。`newLink(b *Bridge, identity *mcp.InitializeResult) *link`（`identity` 为 `nil` 时用占位值），方法 `setUpstream(*upstream)`、`upstream() *upstream`、`middleware(next mcp.MethodHandler) mcp.MethodHandler`
+  - `type link struct`：一个代理 Server 加它对应的上游和下游。`newLink(b *Bridge, identity *mcp.InitializeResult) *link`（`identity` 为 `nil` 时用占位值），方法 `setUpstream(*upstream)`、`upstream() *upstream`、`middleware(next mcp.MethodHandler) mcp.MethodHandler`（终审修复改：`setUpstream` 返回 `bool`，链接已结束时返回 `false`，并在绑定的同一把锁下记录启动日志。）
   - 测试辅助（定义在 `bridge_test.go`）：`startBridge(t, behavior string, stateless bool, tune func(*Options)) *testEnv`；`testEnv` 有导出字段 `URL`、`Token`、`PidDir`、`Logs *bytes.Buffer`，方法 `livePIDs() []int`、`stop() error`；`hasTool(t, ctx, cs, name string) bool`；`connectLegacy(t, env, copts) *mcp.ClientSession`；`post(t, ctx, env, body string, headers map[string]string) *http.Response`；`mustRequest(t, ctx, env, body, headers) *http.Request`；常量 `initializeBody`
   - 控制者在本任务开工前补充的三点（裁定见台账）：
     1. `connectUpstream` 增加一个 `impl *mcp.Implementation` 参数（放在 `cfg` 之后），作为上游客户端自报的身份；`nil` 表示用 mt 自己的身份。本任务实现这一点，并把 Task 4 测试里的调用改成传 `nil`。有状态模式下这里传下游 `initialize` 请求里的 `ClientInfo`。
@@ -2164,7 +2164,7 @@ Expected: FAIL，编译错误 `undefined: Serve` / `undefined: run`
   1. 关闭“已绑定但还没服务”的监听，用的是包内未导出的 `(*Bridge).releaseListener`，没有走“用已取消的 ctx 调 `Serve`”的绕路。
   2. `cmd` 包的测试自带 `TestMain`，转给 `testutil.IsHelper` / `testutil.RunHelper`，和 `internal/bridge/main_test.go` 一样，因为夹具就在测试二进制里。
   3. 轮询日志缓冲区的测试要配一把锁：logger、上游 stderr 和测试 goroutine 共用同一个缓冲区。
-  4. 留给最终评审的小问题：`TestServe_OneBridgeFailingDoesNotAffectOthers` 在 `Serve` 起 goroutine 后立刻连接，抢在绑定之前会偶发失败；两条 `TestServe_` 传 `nil` 选项，`-v` 下日志会到 stderr。
+  4. 留给最终评审的小问题：`TestServe_OneBridgeFailingDoesNotAffectOthers` 在 `Serve` 起 goroutine 后立刻连接，抢在绑定之前会偶发失败；两条 `TestServe_` 传 `nil` 选项，`-v` 下日志会到 stderr。（终审修复已改：测试重试到连上为止，并传入丢弃日志的选项。）
 
 - [ ] **Step 4: 运行，确认通过**
 
@@ -2222,3 +2222,15 @@ Inspector 跑完后看 mt 的日志。如果会话没有结束，用 curl 带上
 git add docs/superpowers
 git commit -m "docs: record end-to-end verification results"
 ```
+
+---
+
+## 终审修复补记（2026-12-25）
+
+整分支评审后的唯一一轮修复。只记与上文规则或签名有关的变化，细节见设计文档对应小节。
+
+- **链接的拆除先取消在途调用**（设计 5.7）：`link` 登记它两个方向上的在途调用，`finish`、`reclaim`、`release` 和客户端的 DELETE 都先取消它们再关闭任何东西；`Serve` 等到上游进程退出才返回。`shutdownTimeout` 改为变量供测试缩短。
+- **有状态桥的模式检查多拦一种请求**：带现代 `MCP-Protocol-Version` 请求头的请求由 mt 以纯文本 400 拒绝（上文 Global Constraints 和任务 3 的规则已改）。
+- **SDK 的记录降为 Debug**（设计 5.9）：`Bridge.sdkLogger()` 把交给 SDK 的 logger 的 Warn 以下记录降为 Debug。
+- **`http.Server` 设 `IdleTimeout`**（2 分钟）；`adopt`、`abandon` 先取桥的锁再取链接的锁，与 `sharedLink` 同序。
+- **`connectUpstream` 的超时路径**见任务 4 的补注；`upstream` 多了一个职责：连接结束后释放为它派生的 ctx（`await` 里）。
