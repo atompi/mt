@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -296,5 +297,31 @@ func TestForwardedMetaCarriesTheUpstreamLegsProtocolVersion(t *testing.T) {
 	// upstream leg: the leg's version is injected.
 	if got := report(t, false, testutil.Dual)[key]; got != "2026-07-28" {
 		t.Errorf("a modern upstream leg saw protocolVersion %v, want its own 2026-07-28", got)
+	}
+}
+
+// Era gating on a stateful bridge with a dual-era upstream, whose leg is the
+// modern one: ping and logging/setLevel, which a modern leg does not have,
+// fall through to the SDK's own answers rather than to an upstream that would
+// reject them. A server/discover without the Mcp-Method header never reaches
+// the proxy at all: the SDK refuses the method on a legacy session, with no
+// modern _meta on the request, before its own gate hands anything to a
+// middleware, so there is no upstream round trip to forward.
+func TestStateful_DualEraUpstreamOnItsModernLeg(t *testing.T) {
+	env := startBridge(t, testutil.Dual, false, nil)
+	ctx := context.Background()
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+
+	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}`, map[string]string{"Mcp-Session-Id": cs.ID()})
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "-32601") || strings.Contains(string(raw), testutil.Instructions) {
+		t.Errorf("a header-less server/discover on a legacy session: status %d, body %s", resp.StatusCode, raw)
+	}
+	if err := cs.Ping(ctx, nil); err != nil {
+		t.Errorf("ping on a modern leg: %v", err)
+	}
+	if err := cs.SetLoggingLevel(ctx, &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
+		t.Errorf("logging/setLevel on a modern leg: %v", err)
 	}
 }
