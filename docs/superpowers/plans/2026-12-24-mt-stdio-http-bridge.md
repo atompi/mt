@@ -274,7 +274,9 @@ func TestHelper_SilentIgnoresDiscoverButAnswersInitialize(t *testing.T) {
 		t.Fatal("Silent answered the server/discover probe")
 	case <-time.After(2 * time.Second):
 	}
-	probe.Command.Process.Kill()
+	// Kill the recorded pid instead of probe.Command.Process: the latter races
+	// with cmd.Start() running on the goroutine above.
+	syscall.Kill(WaitLivePIDs(t, dir, 1)[0], syscall.SIGKILL)
 
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "0"}, nil).
 		Connect(ctx, Transport(Silent, dir), &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
@@ -318,10 +320,10 @@ func TestHelper_RecordsItsProcessAndStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	WaitLivePIDs(t, dir, 1)
+	cs.Close() // the stderr copy goroutine is only done once cmd.Wait has run
 	if !strings.Contains(stderr.String(), "upstream stderr line") {
 		t.Errorf("stderr = %q", stderr.String())
 	}
-	cs.Close()
 	WaitLivePIDs(t, dir, 0)
 }
 ```
