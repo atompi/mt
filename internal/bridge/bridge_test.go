@@ -210,3 +210,70 @@ func TestBridge_ServeReturnsWhenTheListenerFails(t *testing.T) {
 		t.Fatal("Serve did not return after its listener failed")
 	}
 }
+
+// sdkSessionLines are the SDK's session bookkeeping records, all logged at
+// Info by the SDK; on a stateless bridge a session is minted per request.
+var sdkSessionLines = []string{"server connecting", "server session connected", "session initialized", "client log level set", "server session disconnected"}
+
+// The SDK's session lines are bookkeeping, not events, and at Info added two
+// or three per request in stateless mode. They reach mt's logger at Debug,
+// so they show with --debug and not otherwise, while mt's own Info lines keep
+// their level.
+func TestBridge_SDKSessionLinesAreLoggedAtDebug(t *testing.T) {
+	// run drives one bridge of the given mode through a session that makes
+	// the SDK log every session line a mode has to log, and returns what the
+	// bridge's logger wrote once Serve has returned.
+	run := func(t *testing.T, stateless bool, level slog.Level) string {
+		t.Helper()
+		var buf bytes.Buffer
+		out := &lockedWriter{w: &buf}
+		env := startBridge(t, testutil.Dual, stateless, func(o *Options) {
+			o.Logger = slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
+			o.Stderr = out
+		})
+		if stateless {
+			cs := connectModern(t, env, nil)
+			testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "x"})
+			cs.Close()
+		} else {
+			cs := connectLegacy(t, env, nil)
+			if err := cs.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
+				t.Fatal(err)
+			}
+			cs.Close()
+		}
+		if err := env.stop(); err != nil {
+			t.Fatal(err)
+		}
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		return buf.String()
+	}
+
+	// At Info the SDK's lines are dropped and mt's own survive.
+	var info bytes.Buffer
+	for _, stateless := range []bool{true, false} {
+		info.WriteString(run(t, stateless, slog.LevelInfo))
+	}
+	for _, line := range sdkSessionLines {
+		if strings.Contains(info.String(), line) {
+			t.Errorf("an SDK session line reached an Info-level log: %q\n%s", line, info.String())
+		}
+	}
+	if !strings.Contains(info.String(), `level=INFO msg="upstream process started"`) || !strings.Contains(info.String(), `level=INFO msg="bridge listening"`) {
+		t.Errorf("mt's own Info lines were demoted:\n%s", info.String())
+	}
+
+	// At Debug they appear, at Debug.
+	for _, stateless := range []bool{true, false} {
+		text := run(t, stateless, slog.LevelDebug)
+		for _, line := range sdkSessionLines {
+			if stateless && (line == "session initialized" || line == "client log level set") {
+				continue // a modern request initializes nothing and sets no level
+			}
+			if !strings.Contains(text, `level=DEBUG msg="`+line+`"`) {
+				t.Errorf("stateless %v: SDK session line %q is not logged at Debug:\n%s", stateless, line, text)
+			}
+		}
+	}
+}

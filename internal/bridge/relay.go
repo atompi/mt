@@ -169,7 +169,7 @@ func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	server := mcp.NewServer(impl, &mcp.ServerOptions{
 		Instructions:       instructions,
 		Capabilities:       caps,
-		Logger:             l.b.logger,
+		Logger:             l.b.sdkLogger(),
 		SubscribeHandler:   l.subscribe,
 		UnsubscribeHandler: l.unsubscribe,
 	})
@@ -858,7 +858,7 @@ func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOpti
 		caps.Sampling = c.Sampling
 		caps.Elicitation = c.Elicitation
 	}
-	opts := &mcp.ClientOptions{Capabilities: caps}
+	opts := &mcp.ClientOptions{Capabilities: caps, Logger: l.b.sdkLogger()}
 	if caps.Elicitation != nil {
 		opts.ElicitationHandler = l.elicit
 	}
@@ -874,9 +874,10 @@ func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOpti
 // relay an upstream's requests to the client, so no elicitation or sampling
 // handler is set, and the downstream client's identity and capabilities
 // reach the upstream in each request's _meta instead. The notification
-// handlers are the link's, as for every upstream.
+// handlers are the link's, as for every upstream, and so is the logger the
+// SDK is given.
 func (l *link) sharedClientOptions() *mcp.ClientOptions {
-	opts := &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}}
+	opts := &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}, Logger: l.b.sdkLogger()}
 	l.relayNotifications(opts)
 	return opts
 }

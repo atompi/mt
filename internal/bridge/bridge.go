@@ -80,7 +80,7 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	}
 	b := &Bridge{cfg: cfg, opts: o, logger: o.Logger, memo: &eraMemo{}, links: make(map[*link]struct{})}
 
-	sdkOpts := &mcp.StreamableHTTPOptions{Stateless: cfg.Stateless, Logger: o.Logger}
+	sdkOpts := &mcp.StreamableHTTPOptions{Stateless: cfg.Stateless, Logger: b.sdkLogger()}
 	if cfg.Stateless {
 		// The spec makes a client closing its response stream a cancellation
 		// of that request; the SDK leaves the propagation off by default.
@@ -110,6 +110,44 @@ func (b *Bridge) Listen() error {
 	b.ln = ln
 	b.logger.Info("bridge listening", "component", "bridge", "bridge", b.cfg.Name, "addr", ln.Addr().String(), "stateless", b.cfg.Stateless)
 	return nil
+}
+
+// sdkLogger is the logger mt hands the SDK, for its HTTP handler, the proxy
+// servers and the upstream clients: the SDK's records below Warn, its
+// session bookkeeping above all, come out at Debug, so they show with
+// --debug and not otherwise, while everything from Warn up keeps its level.
+// mt's own lines do not go through it and keep their levels.
+func (b *Bridge) sdkLogger() *slog.Logger {
+	return slog.New(demotingHandler{b.logger.Handler()})
+}
+
+// demotingHandler emits every record below Warn at Debug, through the
+// handler it wraps.
+type demotingHandler struct{ slog.Handler }
+
+func (d demotingHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return d.Handler.Enabled(ctx, demoted(level))
+}
+
+func (d demotingHandler) Handle(ctx context.Context, r slog.Record) error {
+	r.Level = demoted(r.Level)
+	return d.Handler.Handle(ctx, r)
+}
+
+func (d demotingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return demotingHandler{d.Handler.WithAttrs(attrs)}
+}
+
+func (d demotingHandler) WithGroup(name string) slog.Handler {
+	return demotingHandler{d.Handler.WithGroup(name)}
+}
+
+// demoted maps a level below Warn to Debug and leaves the rest alone.
+func demoted(level slog.Level) slog.Level {
+	if level < slog.LevelWarn {
+		return slog.LevelDebug
+	}
+	return level
 }
 
 // Addr returns the bound address, or "" before Listen.
