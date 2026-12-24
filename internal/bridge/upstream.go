@@ -40,6 +40,7 @@ func (m *eraMemo) pinned() bool { return m.legacy.Load() }
 type upstream struct {
 	session  *mcp.ClientSession
 	prefixer *linePrefixer
+	pid      int
 	done     chan struct{}
 
 	mu      sync.Mutex
@@ -50,6 +51,16 @@ type upstream struct {
 // minProtocolVersion.
 func (u *upstream) Legacy() bool {
 	return u.session.InitializeResult().ProtocolVersion < minProtocolVersion
+}
+
+// PID returns the pid of the upstream process, or 0 once it has exited.
+func (u *upstream) PID() int {
+	select {
+	case <-u.done:
+		return 0
+	default:
+		return u.pid
+	}
 }
 
 // Done returns a channel closed once the upstream connection has ended.
@@ -71,22 +82,26 @@ func (u *upstream) Close() error {
 
 // connectUpstream starts cfg's command and handshakes with it as an MCP
 // client. ctx is the owner's lifetime context, never an HTTP request
-// context. The first attempt lets the SDK probe server/discover; if that
-// times out, a fresh process gets a legacy initialize attempt, and success
-// there is pinned in memo. With memo already pinned, only the legacy attempt
-// is made. clientOpts may be nil for an identity-only client.
-func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+// context. impl is the identity the client presents to the upstream; nil
+// means mt's own. The first attempt lets the SDK probe server/discover; if
+// that times out, a fresh process gets a legacy initialize attempt, and
+// success there is pinned in memo. With memo already pinned, only the legacy
+// attempt is made. clientOpts may be nil for an identity-only client.
+func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+	if impl == nil {
+		impl = &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
+	}
 	opts := upstreamClientOptions(clientOpts)
 
 	if memo != nil && memo.pinned() {
-		u, err := dialUpstream(ctx, cfg, opts, legacySessionOptions(), timeout, stderr)
+		u, err := dialUpstream(ctx, cfg, impl, opts, legacySessionOptions(), timeout, stderr)
 		if err != nil {
 			return nil, fmt.Errorf("legacy connect: %w", err)
 		}
 		return u, nil
 	}
 
-	u, err := dialUpstream(ctx, cfg, opts, nil, timeout, stderr)
+	u, err := dialUpstream(ctx, cfg, impl, opts, nil, timeout, stderr)
 	if err == nil {
 		return u, nil
 	}
@@ -94,7 +109,7 @@ func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.Cli
 	if !errors.Is(err, ErrConnectTimeout) {
 		return nil, first
 	}
-	u, err = dialUpstream(ctx, cfg, opts, legacySessionOptions(), timeout, stderr)
+	u, err = dialUpstream(ctx, cfg, impl, opts, legacySessionOptions(), timeout, stderr)
 	if err != nil {
 		return nil, errors.Join(first, fmt.Errorf("legacy connect: %w", err))
 	}
@@ -125,13 +140,13 @@ func legacySessionOptions() *mcp.ClientSessionOptions {
 // process, bounded by timeout. On timeout the process is killed and the
 // handshake's own cleanup is awaited before the attempt reports
 // ErrConnectTimeout.
-func dialUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderr io.Writer) (*upstream, error) {
 	cmd := exec.Command(cfg.Cmd, cfg.Args...)
 	cmd.Env = append(os.Environ(), cfg.EnvList()...)
 	prefixer := newLinePrefixer(cfg.Name, stderr)
 	cmd.Stderr = prefixer
 
-	client := mcp.NewClient(&mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}, clientOpts)
+	client := mcp.NewClient(impl, clientOpts)
 	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{})}
 
 	type connectResult struct {
@@ -163,7 +178,9 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.Client
 		prefixer.flushPartial()
 		return nil, res.err
 	}
-	u := &upstream{session: res.cs, prefixer: prefixer, done: make(chan struct{})}
+	// cmd.Process was written by Start on the connect goroutine, which
+	// returned before res arrived on ch.
+	u := &upstream{session: res.cs, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{})}
 	go u.await()
 	return u, nil
 }

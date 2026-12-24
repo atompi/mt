@@ -40,7 +40,7 @@ func TestConnectUpstream_DetectsTheUpstreamEra(t *testing.T) {
 	}{{testutil.Dual, false}, {testutil.Legacy, true}, {testutil.Modern, false}} {
 		cfg := upstreamConfig(t, tt.behavior)
 		memo := &eraMemo{}
-		u, err := connectUpstream(context.Background(), cfg, nil, memo, 10*time.Second, io.Discard)
+		u, err := connectUpstream(context.Background(), cfg, nil, nil, memo, 10*time.Second, io.Discard)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.behavior, err)
 		}
@@ -55,7 +55,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Silent)
 	memo := &eraMemo{}
 	start := time.Now()
-	u, err := connectUpstream(context.Background(), cfg, nil, memo, 300*time.Millisecond, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, memo, 300*time.Millisecond, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	u.Close()
 
 	start = time.Now()
-	u, err = connectUpstream(context.Background(), cfg, nil, memo, 300*time.Millisecond, io.Discard)
+	u, err = connectUpstream(context.Background(), cfg, nil, nil, memo, 300*time.Millisecond, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 func TestConnectUpstream_DeadUpstreamTimesOutAndLeavesNoProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dead)
 	start := time.Now()
-	_, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 300*time.Millisecond, io.Discard)
+	_, err := connectUpstream(context.Background(), cfg, nil, nil, &eraMemo{}, 300*time.Millisecond, io.Discard)
 	if !errors.Is(err, ErrConnectTimeout) || time.Since(start) > 5*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
@@ -89,7 +89,7 @@ func TestConnectUpstream_EnvironmentAndStderr(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Env = append(cfg.Env, map[string]string{"ABC": "abc"})
 	var stderr bytes.Buffer
-	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, &stderr)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, &eraMemo{}, 10*time.Second, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestConnectUpstream_EnvironmentAndStderr(t *testing.T) {
 func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Cmd = "mt-no-such-binary"
-	_, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	_, err := connectUpstream(context.Background(), cfg, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "mt-no-such-binary") {
 		t.Fatalf("err = %v", err)
 	}
@@ -120,7 +120,7 @@ func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 
 func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 
 func TestUpstream_ReportsProcessExit(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
