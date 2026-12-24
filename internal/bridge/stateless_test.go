@@ -362,3 +362,26 @@ func TestSharedLink_DropsNotificationsBeforeTheProxyIsMounted(t *testing.T) {
 		t.Errorf("a resource update without a proxy server was not dropped with a log:\n%s", logs.String())
 	}
 }
+
+// A modern client that skips server/discover and sends a modern version
+// header gets mt's plain-text 400: nothing is logged, no upstream starts
+// and no link is minted for the request.
+func TestStateful_ModernVersionHeaderIsRejectedByTheBridge(t *testing.T) {
+	env := startBridge(t, testutil.Dual, false, nil)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`
+	resp := post(t, context.Background(), env, body, map[string]string{
+		"MCP-Protocol-Version": "2026-07-28",
+		"Mcp-Method":           "tools/list",
+	})
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest || strings.Contains(string(raw), "jsonrpc") || !strings.Contains(string(raw), "set stateless: true") {
+		t.Errorf("status = %d, body %s", resp.StatusCode, raw)
+	}
+	waitForLinks(t, env, 0)
+	if pids := testutil.LivePIDs(env.PidDir); len(pids) != 0 {
+		t.Errorf("a rejected request started upstream processes: %v", pids)
+	}
+	if logs := env.Logs.String(); strings.Contains(logs, "level=WARN") {
+		t.Errorf("a mode rejection was logged:\n%s", logs)
+	}
+}
