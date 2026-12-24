@@ -541,7 +541,7 @@ git commit -m "feat: add bearer token auth and protocol mode check"
   - `var ErrConnectTimeout = errors.New("upstream did not finish connecting in time")`
   - `type upstream struct`（字段不导出，同包测试可以读 `session`），方法 `Legacy() bool`、`Done() <-chan struct{}`、`Err() error`、`Close() error`
   - `type eraMemo struct`，方法 `pinned() bool`
-  - `func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error)`
+  - `func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error)`。`impl` 是上游客户端向 stdio server 自报的身份，`nil` 表示用 mt 自己的身份。（这个参数是 Task 5 开工前补上的：有状态模式要把下游客户端的身份传给上游。Task 4 的测试代码里还没有这个参数，按 `nil` 传入即可。）
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -740,6 +740,10 @@ git commit -m "feat: connect to stdio upstreams with protocol era detection"
   - `func (b *Bridge) Listen() error`、`func (b *Bridge) Addr() string`、`func (b *Bridge) Serve(ctx context.Context) error`（ctx 结束后回收全部上游并返回 `nil`）
   - `type link struct`：一个代理 Server 加它对应的上游和下游。`newLink(b *Bridge, identity *mcp.InitializeResult) *link`（`identity` 为 `nil` 时用占位值），方法 `setUpstream(*upstream)`、`upstream() *upstream`、`middleware(next mcp.MethodHandler) mcp.MethodHandler`
   - 测试辅助（定义在 `bridge_test.go`）：`startBridge(t, behavior string, stateless bool, tune func(*Options)) *testEnv`；`testEnv` 有导出字段 `URL`、`Token`、`PidDir`、`Logs *bytes.Buffer`，方法 `livePIDs() []int`、`stop() error`；`hasTool(t, ctx, cs, name string) bool`；`connectLegacy(t, env, copts) *mcp.ClientSession`；`post(t, ctx, env, body string, headers map[string]string) *http.Response`；`mustRequest(t, ctx, env, body, headers) *http.Request`；常量 `initializeBody`
+  - 控制者在本任务开工前补充的三点（裁定见台账）：
+    1. `connectUpstream` 增加一个 `impl *mcp.Implementation` 参数（放在 `cfg` 之后），作为上游客户端自报的身份；`nil` 表示用 mt 自己的身份。本任务实现这一点，并把 Task 4 测试里的调用改成传 `nil`。有状态模式下这里传下游 `initialize` 请求里的 `ClientInfo`。
+    2. `upstream` 增加方法 `PID() int`（进程已退出时返回 0）。桥在 Info 级别记录上游进程的启动（桥名、pid）和退出（桥名、pid、结束原因）。
+    3. 链接（`link`）在下游会话结束时就要忘掉，不管 `initialize` 到来过没有：`getServer` 为每个新会话建一个 `link`，SDK 会在请求结束后关闭没初始化的会话，所以 `link` 在它见到的第一个请求上就起一个等待下游会话结束的 goroutine。否则一个没初始化就被关闭的会话会让它的 `link` 永远留在桥的登记表里。
 
 - [ ] **Step 1: 写失败的测试**
 
