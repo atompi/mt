@@ -1346,7 +1346,7 @@ git commit -m "feat: reclaim upstream processes with their sessions"
 
 **Files:**
 - Create: `internal/bridge/notify.go`
-- Modify: `internal/bridge/relay.go`
+- Modify: `internal/bridge/relay.go`, `internal/bridge/upstream.go`
 - Test: `internal/bridge/notify_test.go`
 
 **Interfaces:**
@@ -1420,6 +1420,11 @@ func TestStateful_ForwardsLogMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
+	// A Go SDK server sends no log message until the client sets a level, so
+	// the test client must ask for them the way any client would.
+	if err := cs.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
+		t.Fatal(err)
+	}
 	if got := testutil.Call(t, context.Background(), cs, "log", nil); got != "logged" {
 		t.Fatalf("log = %q", got)
 	}
@@ -1502,6 +1507,10 @@ Expected: FAIL，通知没有到达（5 秒后超时），或 `subscribe` 报错
   - `ResourceUpdatedHandler`：调 `l.srv.ResourceUpdated(ctx, req.Params)`。
 - `notifyListChanged`（旧协议会话）：在 `l.srv` 上加一个哨兵特性再立刻移除。哨兵是一个 `mcp.Prompt`（名字 `mt-sentinel`）、一个 `mcp.Tool`（输入 schema 必须是 `json.RawMessage(`{"type":"object"}`)`）、或一个 `mcp.Resource`（URI `mt://sentinel`）。SDK 对“加”和“删”各安排一次通知，10 毫秒防抖后发给旧会话。
 - 订阅：`ServerOptions.SubscribeHandler` 转发到 `ClientSession.Subscribe`，`UnsubscribeHandler` 转发到 `Unsubscribe`，传上游会话的生命周期 `ctx`。两个处理器必须同时设置。
+- 控制者在本任务实施中补充的三点（裁定见台账）：
+  1. **响应之前的通知要先派发完**。SDK 的读循环把响应就地交付给等待中的调用，而把之前到达的通知排队交给另一个 goroutine。所以调用返回时，上游在响应之前发出的通知往往还没派发，登记项却要被释放了。做法：上游连接上统计“已读取”和“已处理”的请求数与通知数，前者在连接的 `Read` 上计，后者在客户端的接收中间件里计。释放登记项之前先等两者持平，上限 1 秒（`settleTimeout`）。释放的登记项不马上删除，而是去掉其中的 `ctx` 再保留一段（每个链接最多 256 条，先进先出），让迟到的通知仍能把 token 还原成下游的值，并走会话的独立流。无状态模式没有独立流，更依赖这一步。
+  2. **计数必须容忍错位**。SDK 会在中间件之前丢掉一些消息（未知方法的通知、参数无法解析的消息），它们计入“已读取”却永远不会计入“已处理”。所以 `settle` 等待超时后要把“已处理”对齐到“已读取”，让一条被丢弃的消息最多只让一次调用多等，而不是之后每次都等满上限。
+  3. **代理生成的 token 不可猜测**。每个链接带一个用 `crypto/rand` 生成的随机前缀，token 形如 `mt-<随机前缀>-<序号>`。无状态模式下所有客户端共用一张登记表，下游客户端自己选的 token 不能撞上代理生成的。
 
 - [ ] **Step 4: 运行，确认通过**
 
