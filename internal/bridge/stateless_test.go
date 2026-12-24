@@ -1,9 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atompi/mt/internal/config"
 	"github.com/atompi/mt/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -329,5 +332,33 @@ func TestStateful_DualEraClientFallsBackToInitialize(t *testing.T) {
 	defer cs.Close()
 	if cs.InitializeResult().ProtocolVersion != "2025-11-25" {
 		t.Errorf("negotiated %q, want the legacy handshake", cs.InitializeResult().ProtocolVersion)
+	}
+}
+
+// A shared link exists before its proxy server does: sharedLink connects the
+// upstream first, because the upstream client's handlers are the link's
+// methods, and mounts the proxy only once the upstream's identity is known.
+// The upstream can send a list change or a resource update in that window,
+// and with no session on the link yet there is nobody to deliver either to,
+// so both are dropped with a debug log rather than sent through a server
+// that is not there.
+func TestSharedLink_DropsNotificationsBeforeTheProxyIsMounted(t *testing.T) {
+	var logs bytes.Buffer
+	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	// The state sharedLink is in between creating the link and mounting
+	// its proxy.
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix(), shared: true}
+	ctx := context.Background()
+	for _, kind := range []string{listTools, listPrompts, listResources} {
+		l.listChanged(ctx, kind)
+		if !strings.Contains(logs.String(), "list change not announced") || !strings.Contains(logs.String(), "list="+kind) {
+			t.Errorf("list change of %q without a proxy server was not dropped with a log:\n%s", kind, logs.String())
+		}
+	}
+	l.sharedClientOptions().ResourceUpdatedHandler(ctx, &mcp.ResourceUpdatedNotificationRequest{
+		Params: &mcp.ResourceUpdatedNotificationParams{URI: testutil.ResourceURI},
+	})
+	if !strings.Contains(logs.String(), "dropping notification before the proxy is mounted") {
+		t.Errorf("a resource update without a proxy server was not dropped with a log:\n%s", logs.String())
 	}
 }

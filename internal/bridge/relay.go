@@ -129,7 +129,8 @@ func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
 // describes it, wired to the link's subscription handlers and forwarding
 // middleware. A shared link calls it only once its upstream is connected,
 // since its identity is the upstream's, though its handlers needed the link
-// before that.
+// before that; they can therefore run before the proxy exists, and the ones
+// that need it drop what arrives until then.
 func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	impl := &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
 	caps := &mcp.ServerCapabilities{}
@@ -156,7 +157,10 @@ func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	l.server = server
 }
 
-// proxy returns the link's proxy server.
+// proxy returns the link's proxy server, or nil while a shared link's is
+// still to be mounted, a window only the upstream client's handlers run in;
+// every other caller runs from the proxy or after sharedLink has stored the
+// link, both of which mean the server exists.
 func (l *link) proxy() *mcp.Server {
 	l.mu.Lock()
 	defer l.mu.Unlock()

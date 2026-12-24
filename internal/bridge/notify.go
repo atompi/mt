@@ -45,10 +45,18 @@ var errSentinel = errors.New("mt's sentinel feature is never served")
 // the link has no downstream session to relay it to.
 var errNoDownstream = errors.New("no downstream session to relay the upstream's request to")
 
+// errNoProxy is the answer of a shared link's handler that needs the proxy
+// server while sharedLink has not mounted it yet, the window between the
+// upstream connecting and its identity being known.
+var errNoProxy = errors.New("the proxy server is not mounted yet")
+
 // relayNotifications sets on opts the handlers that carry the upstream's
 // notifications to this link's downstream session. They advertise no
 // capability, and every upstream can emit notifications, so they are set on
-// every upstream client.
+// every upstream client. A shared link's run from the moment its upstream
+// connects, before sharedLink mounts the proxy, and the ones that need the
+// proxy drop what arrives in that window, since no session is on the link
+// yet to receive it.
 func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 	opts.ProgressNotificationHandler = l.upstreamProgress
 	opts.LoggingMessageHandler = l.upstreamLog
@@ -62,7 +70,12 @@ func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 		l.listChanged(ctx, listResources)
 	}
 	opts.ResourceUpdatedHandler = func(ctx context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
-		l.undelivered(notifyResourceUpdated, l.proxy().ResourceUpdated(ctx, req.Params))
+		s := l.proxy()
+		if s == nil {
+			l.drop(notifyResourceUpdated, "before the proxy is mounted")
+			return
+		}
+		l.undelivered(notifyResourceUpdated, s.ResourceUpdated(ctx, req.Params))
 	}
 }
 
@@ -80,10 +93,16 @@ func (l *link) route(ctx context.Context, kind string, p mcp.Params) (down *mcp.
 	down = l.down
 	l.mu.Unlock()
 	if down == nil {
-		l.b.logger.Debug("dropping notification without a session", "component", "bridge", "bridge", l.b.cfg.Name, "notification", kind)
+		l.drop(kind, "without a session")
 		return nil, nil, false
 	}
 	return down, ctx, true
+}
+
+// drop logs at Debug a notification of kind that reached the link with no
+// downstream to deliver it to, saying why.
+func (l *link) drop(kind, why string) {
+	l.b.logger.Debug("dropping notification "+why, "component", "bridge", "bridge", l.b.cfg.Name, "notification", kind)
 }
 
 // downstream returns the link's downstream session, which is where an
@@ -164,9 +183,11 @@ const announceTimeout = 10 * time.Second
 // subscriptions/listen streams that asked for that list, which is the only
 // way a stateless client hears of one, as it has no standalone stream. The
 // proxy's own feature set is left alone, and a session with no listen for
-// the list hears nothing. Sessions are told each on its own goroutine and
-// under its own deadline, so a stalled stream holds up neither the others
-// nor the upstream client's handler that runs this.
+// the list hears nothing. Before the proxy is mounted there are no sessions
+// to tell, and the change is reported undelivered rather than announced.
+// Sessions are told each on its own goroutine and under its own deadline, so
+// a stalled stream holds up neither the others nor the upstream client's
+// handler that runs this.
 func (l *link) announceListChanged(ctx context.Context, kind string) error {
 	var notify func(*mcp.ServerSession, context.Context) error
 	switch kind {
@@ -179,7 +200,11 @@ func (l *link) announceListChanged(ctx context.Context, kind string) error {
 	default:
 		return fmt.Errorf("unknown feature list %q", kind)
 	}
-	for ss := range l.proxy().Sessions() {
+	s := l.proxy()
+	if s == nil {
+		return errNoProxy
+	}
+	for ss := range s.Sessions() {
 		go func() {
 			ctx, cancel := context.WithTimeout(ctx, announceTimeout)
 			defer cancel()
