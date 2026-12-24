@@ -245,6 +245,11 @@ mcps:
 
 **多轮请求（旧协议客户端）**：SDK 自带的 MRTR 中间件在这里帮不上忙。它是 `NewServer` 时装上的，位于代理后来添加的中间件内侧，而转发在代理的中间件里完成，不会经过它。所以对旧协议会话，代理自己完成这个循环：上游返回“需要输入”的结果时，按 `inputRequests` 逐个调用 `ServerSession.Elicit`、`CreateMessage` 或 `ListRoots`，把答复放进 `inputResponses`、把 `requestState` 原样带回，重新转发。最多重试 10 次，与 SDK 的上限一致。做法参照 SDK 的 `serverMultiRoundTripMiddleware`（`mcp/mrtr.go:138-220`）。新协议客户端不需要这一步，结果原样返回，由客户端自己重试。
 
+实施中补充的两点（任务 9）：
+
+- 循环的第一轮就是下游自己的请求，连同它带来的 `inputResponses` 和 `requestState`。新协议客户端自己重试时正是带着这两个字段，丢了它们上游就会反复重新提问。
+- 有状态桥上只有旧协议会话：SDK 的有状态 HTTP 处理器对带 `_meta.protocolVersion` 或新版本请求头的请求一律回 400（-32022），`server/discover` 除外。所以“新协议客户端自己重试”只出现在无状态桥上。结果只报“需要输入”却既没有请求也没有状态时，是上游过载，代理回错误。
+
 **透传规则**：
 
 - 参数里的 `_meta` 原样转发，只删掉 `io.modelcontextprotocol/protocolVersion` 这一个键，由 SDK 客户端注入上游腿实际协商的版本。
@@ -280,6 +285,8 @@ mcps:
 - `elicitation/create` → `ServerSession.Elicit`
 - `sampling/createMessage` → `ServerSession.CreateMessage` 或 `CreateMessageWithTools`
 - `roots/list` → 用客户端的接收中间件截获，返回 `ServerSession.ListRoots` 的结果
+
+这些处理器拿到的是上游连接的 ctx，不带下游请求的标识，所以 SDK 把请求写在该会话的独立 SSE 流（GET 流）上。不打开这条流的客户端会在这样的调用上得到错误，而不是一直等着；要支持这类客户端，得把上游的异步请求对应到并发的下游请求上，本设计不做。
 
 其它组合下这些请求到不了下游（见 5.8）。
 

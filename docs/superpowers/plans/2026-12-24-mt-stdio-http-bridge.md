@@ -1533,7 +1533,7 @@ git commit -m "feat: forward upstream notifications to stateful sessions"
 - Test: `internal/bridge/reverse_test.go`
 
 **Interfaces:**
-- Produces: `func (l *link) relayMRTR(ctx context.Context, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error)`；`func (l *link) fulfilInputRequests(ctx context.Context, requests mcp.InputRequestMap) (mcp.InputResponseMap, error)`。`tools/call`、`prompts/get`、`resources/read` 的转发改经 `relayMRTR`。
+- Produces: `func (l *link) relayMRTR(ctx context.Context, responses mcp.InputResponseMap, state string, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error)`；`func (l *link) fulfilInputRequests(ctx context.Context, requests mcp.InputRequestMap) (mcp.InputResponseMap, error)`。`tools/call`、`prompts/get`、`resources/read` 的转发改经 `relayMRTR`。`connectUpstream` 和 `dialUpstream` 多一个参数 `receive mcp.Middleware`，是挂在上游客户端上的接收中间件，可以为 `nil`。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -1635,11 +1635,18 @@ Expected: FAIL
   - `CreateMessageHandler` 调 `l.down.CreateMessage(ctx, req.Params)`。
   - `roots/list`：给上游客户端加一个接收中间件，方法为 `roots/list` 且下游声明了根目录能力时返回 `l.down.ListRoots(ctx, params)`，否则交给 `next`。
 - `relayMRTR`（代理自己的多轮请求循环，做法参照 SDK 的 `serverMultiRoundTripMiddleware`）：
-  1. 调 `call(nil, "")` 得到结果。出错或结果不“需要输入”就返回。
+  1. 第一轮调 `call(responses, state)`，两个值取自请求自带的 `inputResponses` 和 `requestState`（旧协议会话两者皆空）。出错或结果不“需要输入”就返回。
   2. 下游会话是新协议时直接返回结果，由客户端自己重试。
   3. 按 `inputRequests` 逐个向下游要答复：`*mcp.ElicitParams` 调 `Elicit`，`*mcp.CreateMessageParams` 调 `CreateMessage`，`*mcp.CreateMessageWithToolsParams` 调 `CreateMessageWithTools`，`*mcp.ListRootsParams` 调 `ListRoots`。
   4. 带着答复和 `requestState` 重新调 `call`。最多 10 次。
   - 读结果里的 `InputRequests` 和 `RequestState` 要按具体类型（`*mcp.CallToolResult`、`*mcp.GetPromptResult`、`*mcp.ReadResourceResult`）做类型switch。
+- 控制者在本任务实施中补充的几点（裁定见台账）：
+  1. **第一轮必须是下游自己的请求。** 新协议客户端自己重试时带着 `inputResponses` 和 `requestState`；第一轮把它们丢掉，上游就会反复重新提问，直到客户端自己的上限。评审把这一点报为严重问题，修复在提交 a3949da。
+  2. **“需要输入”的判定。** 结果带 `inputRequests` 或 `requestState`，或者 `NeedsInput()` 为真，都算。只报 `NeedsInput()` 而两者皆空是上游过载，返回错误；到 10 轮上限也返回错误。向下游逐个要答复。
+  3. **`roots/list` 的截取是上游客户端的接收中间件。** `dialUpstream` 用同一次调用挂上：`client.AddReceivingMiddleware(in.middleware, receive)`。后挂的中间件在外层，所以计数中间件必须排在前面，没走 `next` 就答复的 `roots/list` 才会被计数。
+  4. **有状态桥上没有新协议下游会话。** SDK 的有状态 HTTP 处理器对带 `_meta.protocolVersion` 或新版本请求头的请求一律回 400（-32022），`server/discover` 除外，任何中间件都看不到它们；Go SDK 客户端连有状态桥时回退到 `initialize`，协商出 2025-11-25。所以“下游是新协议”的分支只在无状态模式（任务 10）生效。
+  5. **测试。** 本节 Step 1 的 `TestStateful_LegacyClientGetsInputRequestsFromAModernUpstream` 在实现之前就能通过，因为 Go SDK 客户端在旧协议会话上也会自己处理多轮请求。钉住代理循环的是 `reverse_test.go` 里禁用客户端多轮处理的几条测试；夹具为此多了 `elicit_forever`（每轮都提问）和 `shed`（只报过载）两个工具。
+  6. **已知限制。** 旧协议上游发起的提问、采样、根目录请求走下游会话的独立 SSE 流（处理器拿到的是上游连接的 ctx）。不打开这条流的客户端会在这样的调用上得到错误；多轮请求那条路径不受影响。
 
 - [ ] **Step 4: 运行，确认通过**
 
