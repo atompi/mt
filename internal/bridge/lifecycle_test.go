@@ -1,9 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atompi/mt/internal/config"
 	"github.com/atompi/mt/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -320,5 +323,23 @@ func waitForLog(t *testing.T, env *testEnv, s string) {
 			t.Fatalf("the log never contained %q:\n%s", s, logs)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A link whose downstream session ended while its upstream was connecting
+// must refuse that upstream: the SDK closes the session as shutdown's
+// reclaim runs, and an upstream bound after finish would sit on a link
+// nobody tracks, never closed. The upstream then gets neither a started
+// nor an exited line, as it was never the link's to begin with.
+func TestLink_SetUpstreamRefusesAFinishedLink(t *testing.T) {
+	var logs bytes.Buffer
+	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(&logs, nil)), links: make(map[*link]struct{})}
+	l := newLink(b, nil)
+	l.finish() // the session ended before any upstream was bound
+	if l.setUpstream(&upstream{}) || l.upstream() != nil {
+		t.Error("a finished link accepted an upstream")
+	}
+	if logs.Len() != 0 {
+		t.Errorf("an upstream refused by a finished link was logged:\n%s", logs.String())
 	}
 }

@@ -55,6 +55,10 @@ const (
 // could act on the error, not on the result.
 var errBusy = errors.New("the server is busy, retry later")
 
+// errSessionEnded answers an initialize whose session ended while its
+// upstream was connecting: there is nobody left to serve the result to.
+var errSessionEnded = errors.New("the session ended while the upstream was connecting")
+
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the
 // request runs under. A retired entry keeps everything but ctx, so that a
@@ -94,7 +98,12 @@ type link struct {
 	down *mcp.ServerSession
 	sid  string
 	up   *upstream
-	pid  int
+	// pid is the upstream's pid as recorded at binding, so the start and
+	// exit lines agree even if the process died in between.
+	pid int
+	// finished is set by finish, under the same snapshot of the other
+	// fields, after which setUpstream refuses an upstream.
+	finished bool
 
 	// calls holds the cancel of every call the link has in flight on either
 	// side, toward the upstream and toward the downstream, and ending is set
@@ -190,26 +199,28 @@ func randomTokenPrefix() string {
 	return hex.EncodeToString(b)
 }
 
-// setUpstream binds the upstream this link relays to.
-func (l *link) setUpstream(u *upstream) {
+// setUpstream binds the upstream this link relays to and logs its start,
+// reporting false without binding or logging when the link has finished
+// instead: the session can end while the upstream is connecting, and an
+// upstream bound then would be tracked by nobody and never closed. The start
+// is logged under the same lock as the binding, so it can never come after
+// the exit line finish logs for the same upstream.
+func (l *link) setUpstream(u *upstream) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.finished {
+		return false
+	}
 	l.up = u
 	l.pid = u.PID()
+	l.b.logger.Info("upstream process started", "component", "bridge", "bridge", l.b.cfg.Name, "pid", l.pid)
+	return true
 }
 
 func (l *link) upstream() *upstream {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.up
-}
-
-// upstreamPID is the pid recorded when the upstream was bound, so the start
-// and exit log lines always agree even if the process dies in between.
-func (l *link) upstreamPID() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.pid
 }
 
 // sessionID is the ID of the downstream session the link adopted, or "".
@@ -349,6 +360,7 @@ func (l *link) finish() {
 		// not park on the upstream about to be closed.
 		l.endCalls()
 		l.mu.Lock()
+		l.finished = true
 		down, up, pid := l.down, l.up, l.pid
 		l.mu.Unlock()
 		if down != nil {
@@ -434,8 +446,12 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 		u.Close()
 		return nil, err
 	}
-	l.setUpstream(u)
-	l.b.logger.Info("upstream process started", "component", "bridge", "bridge", l.b.cfg.Name, "pid", l.upstreamPID())
+	// The session may have ended while the request ran; the upstream is
+	// closed here rather than bound to a link nobody tracks any more.
+	if !l.setUpstream(u) {
+		u.Close()
+		return nil, errSessionEnded
+	}
 	go l.awaitUpstream(u)
 	if ir, ok := res.(*mcp.InitializeResult); ok {
 		return mirrorInitialize(ir, u.session.InitializeResult()), nil

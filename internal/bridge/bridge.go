@@ -237,7 +237,6 @@ func (b *Bridge) sharedLink() *link {
 	l.mountProxy(u.session.InitializeResult())
 	l.setUpstream(u)
 	b.shared = l
-	b.logger.Info("upstream process started", "component", "bridge", "bridge", b.cfg.Name, "pid", l.upstreamPID())
 	go l.awaitUpstream(u)
 	return l
 }
