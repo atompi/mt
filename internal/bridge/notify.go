@@ -176,12 +176,26 @@ type inbound struct {
 	mu      sync.Mutex
 	read    int
 	handled int
-	// stepped is closed and replaced whenever handled advances; guarded by mu.
+	// forgiven counts the messages read through forgivenThrough that settle
+	// gave up on and that have not been handled since. Completions arrive in
+	// read order, so one that arrives while nothing has been read beyond
+	// forgivenThrough is known to consume a forgiveness rather than to be a
+	// newer message; one that cannot be told apart counts as handled, and the
+	// totals then overcount by one until the newer message completes too, at
+	// which point the forgiveness is withdrawn. All guarded by mu.
+	forgiven        int
+	forgivenThrough int
+	// stepped is closed and replaced whenever a count changes; guarded by mu.
 	stepped chan struct{}
 }
 
 func newInbound() *inbound {
 	return &inbound{stepped: make(chan struct{})}
+}
+
+func (in *inbound) wake() {
+	close(in.stepped)
+	in.stepped = make(chan struct{})
 }
 
 // readOne records a request or notification taken off the connection.
@@ -195,8 +209,12 @@ func (in *inbound) readOne() {
 func (in *inbound) handledOne() {
 	in.mu.Lock()
 	in.handled++
-	close(in.stepped)
-	in.stepped = make(chan struct{})
+	if in.forgiven > 0 && in.read == in.forgivenThrough {
+		in.forgiven--
+	} else if in.handled+in.forgiven > in.read {
+		in.forgiven = in.read - in.handled
+	}
+	in.wake()
 	in.mu.Unlock()
 }
 
@@ -213,10 +231,11 @@ func (in *inbound) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 }
 
 // settle waits until every message read off the connection before now has
-// been handled, and reports whether the handler caught up. On giving up it
-// leaves exactly those messages behind: one the SDK dropped before the
-// middleware then costs one call one wait, not every later call the whole
-// settleTimeout.
+// been handled or given up on, and reports whether the handler caught up. On
+// giving up it forgives exactly the messages read before the wait, so one
+// the SDK dropped before the middleware costs one call one wait, not every
+// later call the whole settleTimeout, while one that was merely slow and
+// completes later is taken back out of the forgiveness by handledOne.
 func (in *inbound) settle() bool {
 	in.mu.Lock()
 	target := in.read
@@ -225,7 +244,7 @@ func (in *inbound) settle() bool {
 	defer timer.Stop()
 	for {
 		in.mu.Lock()
-		caughtUp, stepped := in.handled >= target, in.stepped
+		caughtUp, stepped := in.handled+in.forgiven >= target, in.stepped
 		in.mu.Unlock()
 		if caughtUp {
 			return true
@@ -234,9 +253,8 @@ func (in *inbound) settle() bool {
 		case <-stepped:
 		case <-timer.C:
 			in.mu.Lock()
-			in.handled = max(in.handled, target)
-			close(in.stepped)
-			in.stepped = make(chan struct{})
+			in.forgiven, in.forgivenThrough = target-in.handled, target
+			in.wake()
 			in.mu.Unlock()
 			return false
 		}

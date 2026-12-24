@@ -204,6 +204,29 @@ func TestNotifyListChangedBuildsASentinelForEveryKind(t *testing.T) {
 	}
 }
 
+// settleWaitsForHandling runs settle and fails the test if it returns before
+// a message is handled, which it then arranges; it reports whether settle
+// caught up.
+func settleWaitsForHandling(t *testing.T, in *inbound) bool {
+	t.Helper()
+	release, handled := make(chan struct{}), make(chan struct{})
+	go func() {
+		<-release
+		in.handledOne()
+		close(handled)
+	}()
+	done := make(chan bool, 1)
+	go func() { done <- in.settle() }()
+	select {
+	case <-done:
+		t.Fatal("settle returned before the notification was handled")
+	case <-time.After(settleTimeout / 4):
+	}
+	close(release)
+	<-handled
+	return <-done
+}
+
 func TestInboundSettleToleratesAMessageTheSDKDrops(t *testing.T) {
 	wait := settleTimeout
 	settleTimeout = 200 * time.Millisecond
@@ -224,23 +247,52 @@ func TestInboundSettleToleratesAMessageTheSDKDrops(t *testing.T) {
 
 	// A message read and handled after that is still waited for.
 	in.readOne()
-	release, handled := make(chan struct{}), make(chan struct{})
-	go func() {
-		<-release
-		in.handledOne()
-		close(handled)
-	}()
-	done := make(chan bool, 1)
-	go func() { done <- in.settle() }()
-	select {
-	case <-done:
-		t.Fatal("settle returned before the notification was handled")
-	case <-time.After(settleTimeout / 4):
-	}
-	close(release)
-	<-handled
-	if !<-done {
+	if !settleWaitsForHandling(t, in) {
 		t.Error("settle gave up on a notification that was handled")
+	}
+
+	// A given-up message that was only slow completes later. With nothing
+	// read since the give-up, the completion is known to be its own: it
+	// consumes the forgiveness instead of counting twice, so a notification
+	// read after it is waited for again.
+	in.readOne()
+	if in.settle() {
+		t.Fatal("settle caught up with a message read and not handled")
+	}
+	in.handledOne()
+	in.readOne()
+	if !settleWaitsForHandling(t, in) {
+		t.Error("settle gave up on a notification that was handled")
+	}
+	if in.handled != 3 {
+		t.Errorf("handled = %d, want the 3 messages actually handled", in.handled)
+	}
+}
+
+func TestInboundSettleWithdrawsForgivenessACountCannotJustify(t *testing.T) {
+	wait := settleTimeout
+	settleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { settleTimeout = wait })
+
+	in := newInbound()
+	// A slow message is given up on, then another is read before the slow
+	// one completes: that completion cannot be told from the new message's,
+	// so it counts as handled and the forgiveness stands for now.
+	in.readOne()
+	if in.settle() {
+		t.Fatal("settle caught up with a message read and not handled")
+	}
+	in.readOne()
+	in.handledOne()
+	// Once the new message completes too, the totals overcount by one: the
+	// forgiveness is withdrawn, and the next notification is waited for.
+	in.handledOne()
+	in.readOne()
+	if !settleWaitsForHandling(t, in) {
+		t.Error("settle gave up on a notification that was handled")
+	}
+	if in.handled != 3 {
+		t.Errorf("handled = %d, want the 3 messages actually handled", in.handled)
 	}
 }
 
