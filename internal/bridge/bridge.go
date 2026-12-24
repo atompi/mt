@@ -22,10 +22,12 @@ const (
 	defaultConnectTimeout = 60 * time.Second
 	defaultSessionTimeout = time.Hour
 	readHeaderTimeout     = 10 * time.Second
-	// shutdownTimeout bounds how long Serve waits for upstream processes to
-	// exit. It exceeds the SDK's close sequence (three waits of 5s each).
-	shutdownTimeout = 20 * time.Second
 )
+
+// shutdownTimeout bounds how long Serve waits for upstream processes to exit.
+// It exceeds the SDK's close sequence (three waits of 5s each). A variable so
+// tests can shorten it.
+var shutdownTimeout = 20 * time.Second
 
 // Options tunes a Bridge. A nil Logger means slog.Default(), a nil Stderr
 // means os.Stderr, a zero ConnectTimeout means 60s and a zero
@@ -87,6 +89,9 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 		sdkOpts.SessionTimeout = o.SessionTimeout
 	}
 	var h http.Handler = mcp.NewStreamableHTTPHandler(b.getServer, sdkOpts)
+	if !cfg.Stateless {
+		h = b.endCallsOnDelete(h)
+	}
 	h = http.NewCrossOriginProtection().Handler(h)
 	h = checkMode(cfg.Stateless, h)
 	h = bearerAuth(cfg.Name, cfg.Token, o.Logger, h)
@@ -247,6 +252,39 @@ func (b *Bridge) forget(l *link) {
 	b.mu.Lock()
 	delete(b.links, l)
 	b.mu.Unlock()
+}
+
+// sessionIDHeader is the header the SDK keys stateful sessions by; the SDK's
+// constant is unexported.
+const sessionIDHeader = "Mcp-Session-Id"
+
+// linkForSession returns the registered link serving the downstream session
+// with the given ID, or nil when none does.
+func (b *Bridge) linkForSession(id string) *link {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for l := range b.links {
+		if l.sessionID() == id {
+			return l
+		}
+	}
+	return nil
+}
+
+// endCallsOnDelete cancels the in-flight calls of the link serving the
+// session a DELETE addresses, before the SDK's own handling closes that
+// session: the close drains in-flight handlers first, and a handler parked on
+// an upstream call would hold the DELETE, and with it the session and its
+// upstream process, until the call returned.
+func (b *Bridge) endCallsOnDelete(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			if l := b.linkForSession(r.Header.Get(sessionIDHeader)); l != nil {
+				l.endCalls()
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Serve runs every configured bridge at once. It binds every address before

@@ -331,6 +331,12 @@ func toolSlow(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResul
 	if err := decodeArgs(req, &args); err != nil {
 		return nil, err
 	}
+	// slow-started tells a test the call is in flight on the upstream side.
+	if piddir := os.Getenv(EnvPiddir); piddir != "" {
+		if err := os.WriteFile(filepath.Join(piddir, "slow-started"), nil, 0o666); err != nil {
+			return nil, err
+		}
+	}
 	select {
 	case <-time.After(time.Duration(args.Ms) * time.Millisecond):
 	case <-ctx.Done():

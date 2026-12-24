@@ -2,9 +2,13 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,4 +138,187 @@ func TestStateful_ClientGivingUpDuringFirstConnectLeavesNoProcess(t *testing.T) 
 		t.Errorf("the second connect took %v: the era was not remembered", elapsed)
 	}
 	cs.Close()
+}
+
+// shortenShutdown bounds Serve's wait for upstream processes in a test.
+func shortenShutdown(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := shutdownTimeout
+	shutdownTimeout = d
+	t.Cleanup(func() { shutdownTimeout = prev })
+}
+
+// waitForFile polls until path exists or 10 seconds have passed.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never appeared", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// slowCallInFlight starts a 30s slow call on cs in the background and returns
+// once the upstream is running it, with a channel closed when the call
+// returns.
+func slowCallInFlight(t *testing.T, env *testEnv, cs *mcp.ClientSession) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "slow", Arguments: map[string]any{"ms": 30000}})
+	}()
+	waitForFile(t, filepath.Join(env.PidDir, "slow-started"))
+	return done
+}
+
+// checkTeardown asserts that stopping the bridge with a call in flight took
+// well under the slow call and the shutdown bound, that Serve returned only
+// once the upstream was gone, and that the log tells the same story.
+func checkTeardown(t *testing.T, env *testEnv, start time.Time, call <-chan struct{}) {
+	t.Helper()
+	if elapsed := time.Since(start); elapsed > shutdownTimeout/2 {
+		t.Errorf("stopping took %v with a call in flight, want well under the %v bound", elapsed, shutdownTimeout)
+	}
+	// Serve has returned, which it does only after every upstream has exited.
+	if pids := testutil.LivePIDs(env.PidDir); len(pids) != 0 {
+		t.Errorf("upstream processes alive after Serve returned: %v", pids)
+	}
+	select {
+	case <-call:
+	case <-time.After(5 * time.Second):
+		t.Error("the in-flight call never returned")
+	}
+	logs := env.Logs.String()
+	if !strings.Contains(logs, "upstream process exited") || !strings.Contains(logs, "reason=closed") {
+		t.Errorf("no exit line with reason=closed:\n%s", logs)
+	}
+	if strings.Contains(logs, "did not exit in time") {
+		t.Errorf("shutdown reported upstream processes that did not exit:\n%s", logs)
+	}
+}
+
+// A tool call in flight must not hold the bridge open at shutdown. The SDK's
+// session Close drains in-flight handlers, and the proxy's handler is parked
+// on the upstream call, so ending the link cancels the call on both its
+// sides: the handler returns, the drain completes, and the upstream is closed
+// through the SDK's own close sequence.
+func TestStateful_ShutdownEndsACallInFlight(t *testing.T) {
+	shortenShutdown(t, 6*time.Second)
+	env := startBridge(t, testutil.Legacy, false, nil)
+	cs := connectLegacy(t, env, nil)
+	testutil.WaitLivePIDs(t, env.PidDir, 1)
+	call := slowCallInFlight(t, env, cs)
+	start := time.Now()
+	if err := env.stop(); err != nil {
+		t.Fatalf("Serve returned %v", err)
+	}
+	checkTeardown(t, env, start, call)
+}
+
+// The shared link is released by closing its upstream directly, which waits
+// for the upstream connection to go idle; the same cancellation makes it idle.
+func TestStateless_ShutdownEndsACallInFlight(t *testing.T) {
+	shortenShutdown(t, 6*time.Second)
+	env := startBridge(t, testutil.Dual, true, nil)
+	cs := connectModern(t, env, nil)
+	testutil.WaitLivePIDs(t, env.PidDir, 1)
+	call := slowCallInFlight(t, env, cs)
+	start := time.Now()
+	if err := env.stop(); err != nil {
+		t.Fatalf("Serve returned %v", err)
+	}
+	checkTeardown(t, env, start, call)
+}
+
+// The cycle the cancellation must break in both directions: the drain waits
+// for the proxy's handler, the handler for the upstream, the upstream for an
+// elicitation answer, and the elicitation for the downstream connection,
+// which closes only after the drain.
+func TestStateful_ShutdownEndsAnElicitationInFlight(t *testing.T) {
+	shortenShutdown(t, 6*time.Second)
+	env := startBridge(t, testutil.Legacy, false, nil)
+	asked := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	copts := &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		once.Do(func() { close(asked) })
+		<-unblock
+		return nil, errors.New("the test is over")
+	}}
+	cs := connectLegacy(t, env, copts)
+	testutil.WaitLivePIDs(t, env.PidDir, 1)
+	call := make(chan struct{})
+	go func() {
+		defer close(call)
+		_, _ = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "elicit_legacy", Arguments: map[string]any{"message": "q"}})
+	}()
+	select {
+	case <-asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the upstream never asked the client")
+	}
+	start := time.Now()
+	if err := env.stop(); err != nil {
+		t.Fatalf("Serve returned %v", err)
+	}
+	checkTeardown(t, env, start, call)
+	close(unblock)
+}
+
+// A client ending its session with a call in flight must not wait for that
+// call: the SDK answers DELETE by closing the session, which drains its
+// in-flight handlers first, so the link's calls are cancelled before the SDK
+// sees the DELETE.
+func TestStateful_DeleteEndsACallInFlight(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	cs := connectLegacy(t, env, nil)
+	testutil.WaitLivePIDs(t, env.PidDir, 1)
+	call := slowCallInFlight(t, env, cs)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, env.URL, nil)
+	req.Header.Set("Authorization", "Bearer "+env.Token)
+	req.Header.Set("Mcp-Session-Id", cs.ID())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE did not complete while a call was in flight: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("DELETE status = %d, want 204", resp.StatusCode)
+	}
+	testutil.WaitLivePIDs(t, env.PidDir, 0)
+	select {
+	case <-call:
+	case <-time.After(5 * time.Second):
+		t.Error("the in-flight call never returned")
+	}
+	// The exit line follows the process's exit by a moment, on the bridge's own goroutine.
+	waitForLog(t, env, "reason=closed")
+	if logs := env.logs(); strings.Contains(logs, "reason=error") {
+		t.Errorf("the upstream was recorded as ending on its own:\n%s", logs)
+	}
+}
+
+// waitForLog polls until the bridge's log contains s or 10 seconds have
+// passed.
+func waitForLog(t *testing.T, env *testEnv, s string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		logs := env.logs()
+		if strings.Contains(logs, s) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the log never contained %q:\n%s", s, logs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

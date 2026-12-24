@@ -281,12 +281,16 @@ func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error
 // modern one, where server-initiated requests are forbidden, or one that
 // never declared the capability. ctx is the upstream connection's; the SDK
 // runs this handler on its own, not under the downstream request the
-// elicitation serves.
+// elicitation serves. The call runs under a context ending with the link, so
+// a link that ends while the downstream has not answered does not wait for
+// it.
 func (l *link) elicit(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 	down, err := l.downstream()
 	if err != nil {
 		return nil, err
 	}
+	ctx, done := l.callContext(ctx)
+	defer done()
 	return down.Elicit(ctx, req.Params)
 }
 
@@ -297,6 +301,8 @@ func (l *link) createMessage(ctx context.Context, req *mcp.CreateMessageRequest)
 	if err != nil {
 		return nil, err
 	}
+	ctx, done := l.callContext(ctx)
+	defer done()
 	return down.CreateMessage(ctx, req.Params)
 }
 
@@ -317,6 +323,8 @@ func (l *link) relayRootsList(next mcp.MethodHandler) mcp.MethodHandler {
 		if !declaredRoots(down) {
 			return next(ctx, method, req)
 		}
+		ctx, done := l.callContext(ctx)
+		defer done()
 		return down.ListRoots(ctx, req.GetParams().(*mcp.ListRootsParams))
 	}
 }

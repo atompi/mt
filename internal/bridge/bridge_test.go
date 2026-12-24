@@ -24,10 +24,19 @@ type testEnv struct {
 	Logs   *bytes.Buffer
 	b      *Bridge
 	stopFn func() error
+	out    *lockedWriter
 }
 
 func (e *testEnv) livePIDs() []int { return testutil.LivePIDs(e.PidDir) }
 func (e *testEnv) stop() error     { return e.stopFn() }
+
+// logs returns the log text so far, safe to read while the bridge still runs;
+// Logs itself is only safe once Serve has returned.
+func (e *testEnv) logs() string {
+	e.out.mu.Lock()
+	defer e.out.mu.Unlock()
+	return e.Logs.String()
+}
 
 // lockedWriter serializes writes to w: the bridge logger and the upstream's
 // prefixed stderr share one buffer in tests, and bytes.Buffer is not safe
@@ -81,7 +90,7 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 			t.Error("the bridge did not stop")
 		}
 	})
-	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, b: b, stopFn: stop}
+	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, b: b, stopFn: stop, out: out}
 }
 
 func hasTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string) bool {

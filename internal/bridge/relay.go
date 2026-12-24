@@ -92,8 +92,16 @@ type link struct {
 
 	mu   sync.Mutex
 	down *mcp.ServerSession
+	sid  string
 	up   *upstream
 	pid  int
+
+	// calls holds the cancel of every call the link has in flight on either
+	// side, toward the upstream and toward the downstream, and ending is set
+	// once the link started ending, after which every new call starts
+	// cancelled; both guarded by mu.
+	calls  map[*inFlightCall]struct{}
+	ending bool
 
 	// tokens maps the proxy progress tokens in flight to their downstream
 	// side, retired lists the released ones whose entry lingers, oldest
@@ -115,6 +123,11 @@ type link struct {
 	initMu     sync.Mutex
 	finishOnce sync.Once
 	done       chan struct{}
+}
+
+// inFlightCall is the registration of one call a link has in flight.
+type inFlightCall struct {
+	cancel context.CancelFunc
 }
 
 // newLink creates a proxy server whose identity is the upstream's once an
@@ -199,6 +212,58 @@ func (l *link) upstreamPID() int {
 	return l.pid
 }
 
+// sessionID is the ID of the downstream session the link adopted, or "".
+func (l *link) sessionID() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sid
+}
+
+// callContext derives from ctx the context of one call the link makes on
+// either side, registered so that ending the link cancels it; the returned
+// function drops the registration and cancels the context once the call
+// returned. A link that is already ending hands out a cancelled context, so
+// no call outlives the link by starting after its teardown.
+func (l *link) callContext(ctx context.Context) (context.Context, func()) {
+	callCtx, cancel := context.WithCancel(ctx)
+	c := &inFlightCall{cancel: cancel}
+	l.mu.Lock()
+	if l.ending {
+		cancel()
+	} else {
+		if l.calls == nil {
+			l.calls = make(map[*inFlightCall]struct{})
+		}
+		l.calls[c] = struct{}{}
+	}
+	l.mu.Unlock()
+	return callCtx, func() {
+		cancel()
+		l.mu.Lock()
+		delete(l.calls, c)
+		l.mu.Unlock()
+	}
+}
+
+// endCalls cancels every call the link has in flight and makes every later
+// one start cancelled. The SDK's Close drains in-flight handlers before it
+// closes anything, and a forwarded call parks its handler until the upstream
+// answers, while an upstream's request parks its handler until the
+// downstream does; at a teardown neither side may be left answering, and the
+// two can even wait on each other. Cancelling is what lets every handler
+// return, whereupon the SDK's close sequence runs and terminates the
+// upstream process.
+func (l *link) endCalls() {
+	l.mu.Lock()
+	l.ending = true
+	calls := l.calls
+	l.calls = nil
+	l.mu.Unlock()
+	for c := range calls {
+		c.cancel()
+	}
+}
+
 func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss, _ := req.GetSession().(*mcp.ServerSession)
@@ -229,26 +294,33 @@ func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 
 // adopt binds the link to its downstream session and starts watching it, so
 // the link is reclaimed whenever the session ends, whether or not initialize
-// ever arrived.
+// ever arrived. It takes the bridge's mutex before the link's, the order
+// sharedLink takes too, so the two are never taken in opposite orders.
 func (l *link) adopt(ss *mcp.ServerSession) {
+	l.b.mu.Lock()
+	defer l.b.mu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.down != nil {
 		return
 	}
-	l.down = ss
-	l.b.remember(l)
+	l.down, l.sid = ss, ss.ID()
+	l.b.links[l] = struct{}{}
 	go l.awaitDownstream(ss)
 }
 
 // abandon forgets a link whose creating request ended before the SDK ever
 // dispatched a message from it, as happens for a request it rejects before
-// dispatch.
+// dispatch. The check and the forgetting are one step, under the same lock
+// order as adopt, so a link adopted just as its request ends is not
+// forgotten while live.
 func (l *link) abandon() {
+	l.b.mu.Lock()
+	defer l.b.mu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.down == nil {
-		l.b.forget(l)
+		delete(l.b.links, l)
 	}
 }
 
@@ -272,6 +344,10 @@ func (l *link) awaitUpstream(u *upstream) {
 // listen again, against the link rebuilt in its place.
 func (l *link) finish() {
 	l.finishOnce.Do(func() {
+		// First, before anything is closed: a handler still parked on a call
+		// would hold the downstream Close below, and any late starter must
+		// not park on the upstream about to be closed.
+		l.endCalls()
 		l.mu.Lock()
 		down, up, pid := l.down, l.up, l.pid
 		l.mu.Unlock()
@@ -304,8 +380,11 @@ func (l *link) finish() {
 }
 
 // reclaim ends the downstream session and waits for the upstream to be
-// closed. A link that never got a session has nothing to reclaim.
+// closed. A link that never got a session has nothing to reclaim. The link's
+// calls are cancelled first: the session's Close drains in-flight handlers,
+// and a forwarded call parks its handler until the upstream answers.
 func (l *link) reclaim() {
+	l.endCalls()
 	l.mu.Lock()
 	down := l.down
 	l.mu.Unlock()
@@ -318,8 +397,11 @@ func (l *link) reclaim() {
 
 // release ends the shared link, which no session ever ends: its upstream is
 // closed directly, and the link is awaited the way reclaim awaits a session
-// link's, since finish runs from the upstream's exit.
+// link's, since finish runs from the upstream's exit. The link's calls are
+// cancelled first, as an upstream Close waits for its connection to go idle,
+// and a forwarded call is an outgoing request only a response retires.
 func (l *link) release() {
+	l.endCalls()
 	l.upstream().Close()
 	<-l.done
 }
@@ -369,6 +451,8 @@ func (l *link) discover(ctx context.Context, next mcp.MethodHandler, req mcp.Req
 	if u == nil || u.Legacy() {
 		return next(ctx, methodDiscover, req)
 	}
+	ctx, done := l.callContext(ctx)
+	defer done()
 	return u.session.Discover(ctx, discoverParams(req.GetParams().(*mcp.DiscoverParams)))
 }
 
@@ -378,7 +462,10 @@ func (l *link) discover(ctx context.Context, next mcp.MethodHandler, req mcp.Req
 // answer, so both fall through to next.
 func (l *link) forwardPing(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
 	if u := l.upstream(); u != nil && u.Legacy() {
-		if err := u.session.Ping(ctx, pingParams(req.GetParams().(*mcp.PingParams))); err != nil {
+		ctx, done := l.callContext(ctx)
+		err := u.session.Ping(ctx, pingParams(req.GetParams().(*mcp.PingParams)))
+		done()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -391,58 +478,66 @@ func (l *link) forwardPing(ctx context.Context, next mcp.MethodHandler, req mcp.
 // to tell, so both fall through to next.
 func (l *link) forwardSetLoggingLevel(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
 	if u := l.upstream(); u != nil && u.Legacy() {
-		if err := u.session.SetLoggingLevel(ctx, setLoggingLevelParams(req.GetParams().(*mcp.SetLoggingLevelParams))); err != nil {
+		ctx, done := l.callContext(ctx)
+		err := u.session.SetLoggingLevel(ctx, setLoggingLevelParams(req.GetParams().(*mcp.SetLoggingLevelParams)))
+		done()
+		if err != nil {
 			return nil, err
 		}
 	}
 	return next(ctx, methodSetLoggingLevel, req)
 }
 
-// forward relays a request to the upstream. The methods that may come back
-// asking for input go through relayMRTR, so the token an upstream's progress
-// notifications quote stays registered for every round, and the barrier
-// before the response runs once, before the final result goes downstream.
+// forward relays a request to the upstream, under a context ending with the
+// link. The methods that may come back asking for input go through relayMRTR,
+// so the token an upstream's progress notifications quote stays registered
+// for every round, and the barrier before the response runs once, before the
+// final result goes downstream.
 func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	u := l.upstream()
 	if u == nil {
 		return nil, errNoUpstream(method)
 	}
+	// Every round, upstream and downstream alike, runs under callCtx: the
+	// relayMRTR loop hands it to the calls that fulfil input requests too.
+	callCtx, done := l.callContext(ctx)
+	defer done()
 	ss, _ := req.GetSession().(*mcp.ServerSession)
 	switch p := req.GetParams().(type) {
 	case *mcp.CallToolParamsRaw:
 		q := callToolParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
-			return u.session.CallTool(ctx, q)
+			return u.session.CallTool(callCtx, q)
 		})
 	case *mcp.ListToolsParams:
-		return u.session.ListTools(ctx, listToolsParams(p))
+		return u.session.ListTools(callCtx, listToolsParams(p))
 	case *mcp.ListPromptsParams:
-		return u.session.ListPrompts(ctx, listPromptsParams(p))
+		return u.session.ListPrompts(callCtx, listPromptsParams(p))
 	case *mcp.GetPromptParams:
 		q := getPromptParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
-			return u.session.GetPrompt(ctx, q)
+			return u.session.GetPrompt(callCtx, q)
 		})
 	case *mcp.ListResourcesParams:
-		return u.session.ListResources(ctx, listResourcesParams(p))
+		return u.session.ListResources(callCtx, listResourcesParams(p))
 	case *mcp.ListResourceTemplatesParams:
-		return u.session.ListResourceTemplates(ctx, listResourceTemplatesParams(p))
+		return u.session.ListResourceTemplates(callCtx, listResourceTemplatesParams(p))
 	case *mcp.ReadResourceParams:
 		q := readResourceParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
-			return u.session.ReadResource(ctx, q)
+			return u.session.ReadResource(callCtx, q)
 		})
 	case *mcp.CompleteParams:
-		return u.session.Complete(ctx, completeParams(p))
+		return u.session.Complete(callCtx, completeParams(p))
 	}
 	return next(ctx, method, req)
 }
