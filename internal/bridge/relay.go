@@ -3,8 +3,11 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"reflect"
 	"sync"
@@ -31,6 +34,10 @@ const (
 	// SDK keeps its constant unexported.
 	progressTokenKey = "progressToken"
 
+	// tokenPrefixBytes is how much randomness a link's progress token
+	// prefix carries.
+	tokenPrefixBytes = 16
+
 	// retiredTokenLimit bounds how many retired progress tokens a link keeps
 	// for notifications the SDK routes only after their call returned; the
 	// SDK's handler goroutine lags the read loop that retires a response by
@@ -54,6 +61,12 @@ type tokenEntry struct {
 type link struct {
 	b      *Bridge
 	server *mcp.Server
+
+	// tokenPrefix makes the progress tokens this link mints unguessable, so
+	// that a downstream client cannot name one of them on a request the proxy
+	// does not mint for. It is empty when the prefix could not be generated,
+	// and then no token is minted. Set once by newLink.
+	tokenPrefix string
 
 	mu   sync.Mutex
 	down *mcp.ServerSession
@@ -89,7 +102,7 @@ func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
 		}
 		instructions = identity.Instructions
 	}
-	l := &link{b: b, done: make(chan struct{})}
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
 	l.server = mcp.NewServer(impl, &mcp.ServerOptions{
 		Instructions:       instructions,
 		Capabilities:       caps,
@@ -99,6 +112,16 @@ func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
 	})
 	l.server.AddReceivingMiddleware(l.middleware)
 	return l
+}
+
+// randomTokenPrefix returns tokenPrefixBytes random bytes in hex, or "" when
+// the system's entropy source failed.
+func randomTokenPrefix() string {
+	b := make([]byte, tokenPrefixBytes)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
 }
 
 // setUpstream binds the upstream this link relays to.
@@ -385,28 +408,40 @@ type tokened interface {
 // mapped back. The returned release must run once the upstream call returned
 // and before its result goes downstream: it waits for the notifications the
 // upstream sent before its response, so they still reach the request's
-// stream, then retires the entry. When q carries no token it does nothing.
+// stream, then retires the entry. It does nothing when q carries no token or
+// the link has no prefix to mint one with, leaving the downstream token as
+// it is.
 func (l *link) swapProgressToken(u *upstream, ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
 	orig := q.GetProgressToken()
 	if orig == nil {
 		return func() {}
 	}
 	token, release := l.registerToken(ss, ctx, orig)
+	if token == "" {
+		return func() {}
+	}
 	q.SetProgressToken(token)
 	return func() {
-		u.settle()
+		if !u.settle() {
+			l.b.logger.Debug("upstream notifications not settled before the response", "component", "bridge", "bridge", l.b.cfg.Name)
+		}
 		release()
 	}
 }
 
 // registerToken mints a proxy progress token for the downstream token orig,
-// recording the session and context to restore for it. The returned release
-// retires the entry.
+// recording the session and context to restore for it; the token is
+// mt-<prefix>-<counter> with the link's own random prefix. The returned
+// release retires the entry. Without a prefix nothing is minted or
+// registered, and the token returned is "".
 func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig any) (string, func()) {
+	if l.tokenPrefix == "" {
+		return "", func() {}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.tokenSeq++
-	token := fmt.Sprintf("mt-%d", l.tokenSeq)
+	token := fmt.Sprintf("mt-%s-%d", l.tokenPrefix, l.tokenSeq)
 	if l.tokens == nil {
 		l.tokens = make(map[string]tokenEntry)
 	}

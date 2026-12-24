@@ -29,13 +29,14 @@ const (
 	// adds and removes; no upstream is likely to use either.
 	sentinelName = "mt-sentinel"
 	sentinelURI  = "mt://sentinel"
-
-	// settleTimeout bounds how long a call that minted a progress token waits
-	// for the notifications the upstream sent before its response; past it the
-	// response goes on, and a notification still queued takes the session's
-	// standalone stream instead of the request's.
-	settleTimeout = time.Second
 )
+
+// settleTimeout bounds how long a call that minted a progress token waits
+// for the notifications the upstream sent before its response; past it the
+// response goes on, and a notification still queued takes the session's
+// standalone stream instead of the request's. A variable so tests can
+// shorten it.
+var settleTimeout = time.Second
 
 var errSentinel = errors.New("mt's sentinel feature is never served")
 
@@ -190,25 +191,33 @@ func (in *inbound) readOne() {
 	in.mu.Unlock()
 }
 
+// handledOne records a message the SDK has handled.
+func (in *inbound) handledOne() {
+	in.mu.Lock()
+	in.handled++
+	close(in.stepped)
+	in.stepped = make(chan struct{})
+	in.mu.Unlock()
+}
+
 // middleware is a receiving middleware for the upstream client that counts
 // each message once the SDK has handled it.
 func (in *inbound) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		res, err := next(ctx, method, req)
 		if method != notificationCancelled {
-			in.mu.Lock()
-			in.handled++
-			close(in.stepped)
-			in.stepped = make(chan struct{})
-			in.mu.Unlock()
+			in.handledOne()
 		}
 		return res, err
 	}
 }
 
 // settle waits until every message read off the connection before now has
-// been handled, giving up after settleTimeout.
-func (in *inbound) settle() {
+// been handled, and reports whether the handler caught up. On giving up it
+// leaves exactly those messages behind: one the SDK dropped before the
+// middleware then costs one call one wait, not every later call the whole
+// settleTimeout.
+func (in *inbound) settle() bool {
 	in.mu.Lock()
 	target := in.read
 	in.mu.Unlock()
@@ -219,12 +228,17 @@ func (in *inbound) settle() {
 		caughtUp, stepped := in.handled >= target, in.stepped
 		in.mu.Unlock()
 		if caughtUp {
-			return
+			return true
 		}
 		select {
 		case <-stepped:
 		case <-timer.C:
-			return
+			in.mu.Lock()
+			in.handled = max(in.handled, target)
+			close(in.stepped)
+			in.stepped = make(chan struct{})
+			in.mu.Unlock()
+			return false
 		}
 	}
 }

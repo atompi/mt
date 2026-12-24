@@ -83,9 +83,10 @@ func (u *upstream) Close() error {
 
 // settle waits until the SDK has handled every request and notification it
 // read off the upstream before now, so that the notifications the upstream
-// sent before a response have been relayed by the time that response goes on.
-func (u *upstream) settle() {
-	u.inbound.settle()
+// sent before a response have been relayed by the time that response goes on,
+// and reports whether it did.
+func (u *upstream) settle() bool {
+	return u.inbound.settle()
 }
 
 // connectUpstream starts cfg's command and handshakes with it as an MCP

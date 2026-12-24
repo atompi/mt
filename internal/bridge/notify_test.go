@@ -2,9 +2,12 @@ package bridge
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,5 +193,91 @@ func TestNotifyListChangedBuildsASentinelForEveryKind(t *testing.T) {
 	}
 	if err := l.notifyListChanged(context.Background(), "widgets"); err == nil {
 		t.Error("notifyListChanged accepted an unknown kind")
+	}
+}
+
+func TestInboundSettleToleratesAMessageTheSDKDrops(t *testing.T) {
+	wait := settleTimeout
+	settleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { settleTimeout = wait })
+
+	in := newInbound()
+	// Read, never handled: the SDK drops a message it rejects before the
+	// receiving middleware, such as a notification whose method it does not
+	// know.
+	in.readOne()
+	in.readOne()
+	if in.settle() {
+		t.Fatal("settle caught up with two messages read and none handled")
+	}
+	if !in.settle() {
+		t.Error("a second settle waited again for the messages the SDK dropped")
+	}
+
+	// A message read and handled after that is still waited for.
+	in.readOne()
+	release, handled := make(chan struct{}), make(chan struct{})
+	go func() {
+		<-release
+		in.handledOne()
+		close(handled)
+	}()
+	done := make(chan bool, 1)
+	go func() { done <- in.settle() }()
+	select {
+	case <-done:
+		t.Fatal("settle returned before the notification was handled")
+	case <-time.After(settleTimeout / 4):
+	}
+	close(release)
+	<-handled
+	if !<-done {
+		t.Error("settle gave up on a notification that was handled")
+	}
+}
+
+func TestRegisterTokenMintsUnguessableTokens(t *testing.T) {
+	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	prefixes := map[string]bool{}
+	for range 2 {
+		l := newLink(b, nil)
+		token, release := l.registerToken(nil, context.Background(), "down")
+		parts := strings.Split(token, "-")
+		if len(parts) != 3 || parts[0] != "mt" {
+			t.Errorf("token %q is not mt-<prefix>-<counter>", token)
+		} else {
+			if raw, err := hex.DecodeString(parts[1]); err != nil || len(raw) < 16 {
+				t.Errorf("prefix %q is not at least 16 random bytes in hex", parts[1])
+			}
+			if _, err := strconv.Atoi(parts[2]); err != nil {
+				t.Errorf("counter %q is not a number", parts[2])
+			}
+			prefixes[parts[1]] = true
+		}
+		if _, err := strconv.Atoi(strings.TrimPrefix(token, "mt-")); err == nil {
+			t.Errorf("token %q has the guessable mt-<number> shape", token)
+		}
+		release()
+	}
+	if len(prefixes) != 2 {
+		t.Errorf("two links minted %d distinct prefixes, want 2", len(prefixes))
+	}
+}
+
+func TestRegisterTokenMintsNothingWithoutAPrefix(t *testing.T) {
+	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	l := newLink(b, nil)
+	l.tokenPrefix = ""
+	token, release := l.registerToken(nil, context.Background(), "down")
+	if token != "" || len(l.tokens) != 0 {
+		t.Errorf("without a prefix: token %q, %d entries registered", token, len(l.tokens))
+	}
+	release()
+	q := &mcp.CallToolParams{Name: "x"}
+	q.SetProgressToken("down")
+	release = l.swapProgressToken(nil, nil, context.Background(), q)
+	defer release()
+	if q.GetProgressToken() != "down" {
+		t.Errorf("the downstream token was replaced without a prefix: %v", q.GetProgressToken())
 	}
 }
