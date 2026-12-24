@@ -54,6 +54,9 @@ type Bridge struct {
 
 	mu    sync.Mutex
 	links map[*link]struct{}
+	// shared is the stateless mode's one link, which serves every request;
+	// stateful mode has none. Guarded by mu.
+	shared *link
 }
 
 func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
@@ -76,7 +79,11 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	b := &Bridge{cfg: cfg, opts: o, logger: o.Logger, memo: &eraMemo{}, links: make(map[*link]struct{})}
 
 	sdkOpts := &mcp.StreamableHTTPOptions{Stateless: cfg.Stateless, Logger: o.Logger}
-	if !cfg.Stateless {
+	if cfg.Stateless {
+		// The spec makes a client closing its response stream a cancellation
+		// of that request; the SDK leaves the propagation off by default.
+		sdkOpts.PropagateRequestCancellation = true
+	} else {
 		sdkOpts.SessionTimeout = o.SessionTimeout
 	}
 	var h http.Handler = mcp.NewStreamableHTTPHandler(b.getServer, sdkOpts)
@@ -109,9 +116,9 @@ func (b *Bridge) Addr() string {
 }
 
 // Serve runs the HTTP server until ctx ends, then closes every downstream
-// session, waits for their upstream processes to exit and returns nil. If the
-// HTTP server stops on its own first, Serve tears everything down the same
-// way and returns the server's error.
+// session and the shared upstream, waits for the upstream processes to exit
+// and returns nil. If the HTTP server stops on its own first, Serve tears
+// everything down the same way and returns the server's error.
 func (b *Bridge) Serve(ctx context.Context) error {
 	if b.ln == nil {
 		return errors.New("bridge is not listening")
@@ -138,13 +145,20 @@ func (b *Bridge) Serve(ctx context.Context) error {
 }
 
 func (b *Bridge) shutdown() {
+	// The lock is held for the snapshot only. sharedLink holds it across a
+	// whole connect, and Serve has already ended the lifetime context, so a
+	// shared link is either in this snapshot or is never stored.
 	b.mu.Lock()
 	links := slices.Collect(maps.Keys(b.links))
+	shared := b.shared
 	b.mu.Unlock()
 
 	var wg sync.WaitGroup
 	for _, l := range links {
 		wg.Go(l.reclaim)
+	}
+	if shared != nil {
+		wg.Go(shared.release)
 	}
 	finished := make(chan struct{})
 	go func() {
@@ -161,10 +175,16 @@ func (b *Bridge) shutdown() {
 	}
 }
 
-// getServer hands the SDK a fresh proxy server for each new session.
+// getServer hands the SDK the proxy server for a request: the bridge's shared
+// one in stateless mode, a fresh one for each new session otherwise.
 func (b *Bridge) getServer(req *http.Request) *mcp.Server {
 	if b.cfg.Stateless {
-		return nil
+		l := b.sharedLink()
+		if l == nil {
+			b.logger.Error("no shared link for the request", "component", "bridge", "bridge", b.cfg.Name)
+			return nil
+		}
+		return l.proxy()
 	}
 	l := newLink(b, nil)
 	b.remember(l)
@@ -172,7 +192,37 @@ func (b *Bridge) getServer(req *http.Request) *mcp.Server {
 		<-req.Context().Done()
 		l.abandon()
 	}()
-	return l.server
+	return l.proxy()
+}
+
+// sharedLink returns the bridge's shared link, connecting its upstream and
+// creating its proxy server first, and doing so again whenever the upstream
+// has exited since; nil when the connect fails. The bridge's mutex is held
+// across a connect, so concurrent requests start one upstream and not one
+// each, and shutdown's snapshot never misses a link.
+func (b *Bridge) sharedLink() *link {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if l := b.shared; l != nil {
+		select {
+		case <-l.upstream().Done():
+			// Exited; a new link takes its place below.
+		default:
+			return l
+		}
+	}
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix(), shared: true}
+	u, err := connectUpstream(b.ctx, b.cfg, nil, l.sharedClientOptions(), nil, b.memo, b.opts.ConnectTimeout, b.opts.Stderr)
+	if err != nil {
+		b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", b.cfg.Name, "error", err)
+		return nil
+	}
+	l.mountProxy(u.session.InitializeResult())
+	l.setUpstream(u)
+	b.shared = l
+	b.logger.Info("upstream process started", "component", "bridge", "bridge", b.cfg.Name, "pid", l.upstreamPID())
+	go l.awaitUpstream(u)
+	return l
 }
 
 func (b *Bridge) remember(l *link) {

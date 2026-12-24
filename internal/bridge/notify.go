@@ -62,7 +62,7 @@ func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 		l.listChanged(ctx, listResources)
 	}
 	opts.ResourceUpdatedHandler = func(ctx context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
-		l.undelivered(notifyResourceUpdated, l.server.ResourceUpdated(ctx, req.Params))
+		l.undelivered(notifyResourceUpdated, l.proxy().ResourceUpdated(ctx, req.Params))
 	}
 }
 
@@ -120,7 +120,13 @@ func (l *link) undelivered(kind string, err error) {
 }
 
 func (l *link) listChanged(ctx context.Context, kind string) {
-	if err := l.notifyListChanged(ctx, kind); err != nil {
+	var err error
+	if l.shared {
+		err = l.announceListChanged(ctx, kind)
+	} else {
+		err = l.notifyListChanged(ctx, kind)
+	}
+	if err != nil {
 		l.b.logger.Debug("list change not announced", "component", "bridge", "bridge", l.b.cfg.Name, "list", kind, "error", err)
 	}
 }
@@ -133,18 +139,54 @@ func (l *link) listChanged(ctx context.Context, kind string) {
 // debounce. List requests are answered by forwarding, so the sentinel never
 // reaches a client.
 func (l *link) notifyListChanged(ctx context.Context, kind string) error {
+	s := l.proxy()
 	switch kind {
 	case listTools:
-		l.server.AddTool(&mcp.Tool{Name: sentinelName, InputSchema: json.RawMessage(`{"type":"object"}`)}, refuseSentinelTool)
-		l.server.RemoveTools(sentinelName)
+		s.AddTool(&mcp.Tool{Name: sentinelName, InputSchema: json.RawMessage(`{"type":"object"}`)}, refuseSentinelTool)
+		s.RemoveTools(sentinelName)
 	case listPrompts:
-		l.server.AddPrompt(&mcp.Prompt{Name: sentinelName}, refuseSentinelPrompt)
-		l.server.RemovePrompts(sentinelName)
+		s.AddPrompt(&mcp.Prompt{Name: sentinelName}, refuseSentinelPrompt)
+		s.RemovePrompts(sentinelName)
 	case listResources:
-		l.server.AddResource(&mcp.Resource{URI: sentinelURI, Name: sentinelName}, refuseSentinelResource)
-		l.server.RemoveResources(sentinelURI)
+		s.AddResource(&mcp.Resource{URI: sentinelURI, Name: sentinelName}, refuseSentinelResource)
+		s.RemoveResources(sentinelURI)
 	default:
 		return fmt.Errorf("unknown feature list %q", kind)
+	}
+	return nil
+}
+
+// announceTimeout bounds one session's list-changed announcement.
+const announceTimeout = 10 * time.Second
+
+// announceListChanged is the shared link's way of announcing a change to the
+// list of kind: every session of the proxy server is told on each of its
+// subscriptions/listen streams that asked for that list, which is the only
+// way a stateless client hears of one, as it has no standalone stream. The
+// proxy's own feature set is left alone, and a session with no listen for
+// the list hears nothing. Sessions are told each on its own goroutine and
+// under its own deadline, so a stalled stream holds up neither the others
+// nor the upstream client's handler that runs this.
+func (l *link) announceListChanged(ctx context.Context, kind string) error {
+	var notify func(*mcp.ServerSession, context.Context) error
+	switch kind {
+	case listTools:
+		notify = func(ss *mcp.ServerSession, ctx context.Context) error { return ss.NotifyToolListChanged(ctx, nil) }
+	case listPrompts:
+		notify = func(ss *mcp.ServerSession, ctx context.Context) error { return ss.NotifyPromptListChanged(ctx, nil) }
+	case listResources:
+		notify = func(ss *mcp.ServerSession, ctx context.Context) error { return ss.NotifyResourceListChanged(ctx, nil) }
+	default:
+		return fmt.Errorf("unknown feature list %q", kind)
+	}
+	for ss := range l.proxy().Sessions() {
+		go func() {
+			ctx, cancel := context.WithTimeout(ctx, announceTimeout)
+			defer cancel()
+			if err := notify(ss, ctx); err != nil {
+				l.b.logger.Debug("list change not announced", "component", "bridge", "bridge", l.b.cfg.Name, "list", kind, "session", ss.ID(), "error", err)
+			}
+		}()
 	}
 	return nil
 }
@@ -166,13 +208,29 @@ func refuseSentinelResource(context.Context, *mcp.ReadResourceRequest) (*mcp.Rea
 // mode the upstream lives exactly as long as the link, and on a modern
 // upstream leg Subscribe keeps a listener alive under whatever context it is
 // given. The SDK records the downstream subscription only once this returns
-// nil.
+// nil. On the shared upstream, which every downstream listen is subscribed
+// through, the upstream hears of a URI when its first listen arrives and the
+// listens are counted, since its Unsubscribe would end them all.
 func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
 	u := l.upstream()
 	if u == nil {
 		return errNoUpstream(methodSubscribe)
 	}
-	return u.session.Subscribe(l.b.ctx, subscribeParams(req.Params))
+	if !l.shared {
+		return u.session.Subscribe(l.b.ctx, subscribeParams(req.Params))
+	}
+	l.subMu.Lock()
+	defer l.subMu.Unlock()
+	if l.subs[req.Params.URI] == 0 {
+		if err := u.session.Subscribe(l.b.ctx, subscribeParams(req.Params)); err != nil {
+			return err
+		}
+	}
+	if l.subs == nil {
+		l.subs = make(map[string]int)
+	}
+	l.subs[req.Params.URI]++
+	return nil
 }
 
 func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
@@ -180,6 +238,16 @@ func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error
 	if u == nil {
 		return errNoUpstream(methodUnsubscribe)
 	}
+	if !l.shared {
+		return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
+	}
+	l.subMu.Lock()
+	defer l.subMu.Unlock()
+	if n := l.subs[req.Params.URI]; n > 1 {
+		l.subs[req.Params.URI] = n - 1
+		return nil
+	}
+	delete(l.subs, req.Params.URI)
 	return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
 }
 

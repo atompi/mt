@@ -67,10 +67,22 @@ type tokenEntry struct {
 }
 
 // link is one proxy server together with the downstream session it serves
-// and that session's stdio upstream.
+// and that session's stdio upstream. A stateless bridge's shared link is the
+// exception that serves every request: it adopts no session, and the bridge
+// owns it.
 type link struct {
-	b      *Bridge
+	b *Bridge
+
+	// server is the proxy server downstream connects to; guarded by mu,
+	// because a shared link's is created once its upstream is connected,
+	// by which time the upstream client's handlers on the link can be
+	// running. Read through proxy.
 	server *mcp.Server
+
+	// shared reports that the link is the bridge's shared one, serving every
+	// request under the session the request arrived on rather than adopting
+	// a session of its own. Set at construction.
+	shared bool
 
 	// tokenPrefix makes the progress tokens this link mints unguessable, so
 	// that a downstream client cannot name one of them on a request the proxy
@@ -90,6 +102,14 @@ type link struct {
 	retired  []string
 	tokenSeq int
 
+	// subs counts, per resource URI, the downstream listens that want the
+	// shared upstream's updates, so that the upstream is subscribed on a
+	// URI's first listen and unsubscribed on its last. subMu guards it and
+	// is held across the upstream calls, so a subscribe and an unsubscribe
+	// of one URI never interleave.
+	subMu sync.Mutex
+	subs  map[string]int
+
 	// initMu serializes initialize handling, so a client that sends it twice
 	// can never start two upstreams.
 	initMu     sync.Mutex
@@ -100,6 +120,17 @@ type link struct {
 // newLink creates a proxy server whose identity is the upstream's once an
 // upstream exists; identity nil selects placeholders that advertise nothing.
 func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
+	l.mountProxy(identity)
+	return l
+}
+
+// mountProxy creates the link's proxy server, with identity as newLink
+// describes it, wired to the link's subscription handlers and forwarding
+// middleware. A shared link calls it only once its upstream is connected,
+// since its identity is the upstream's, though its handlers needed the link
+// before that.
+func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	impl := &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
 	caps := &mcp.ServerCapabilities{}
 	var instructions string
@@ -112,16 +143,24 @@ func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
 		}
 		instructions = identity.Instructions
 	}
-	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
-	l.server = mcp.NewServer(impl, &mcp.ServerOptions{
+	server := mcp.NewServer(impl, &mcp.ServerOptions{
 		Instructions:       instructions,
 		Capabilities:       caps,
-		Logger:             b.logger,
+		Logger:             l.b.logger,
 		SubscribeHandler:   l.subscribe,
 		UnsubscribeHandler: l.unsubscribe,
 	})
-	l.server.AddReceivingMiddleware(l.middleware)
-	return l
+	server.AddReceivingMiddleware(l.middleware)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.server = server
+}
+
+// proxy returns the link's proxy server.
+func (l *link) proxy() *mcp.Server {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.server
 }
 
 // randomTokenPrefix returns tokenPrefixBytes random bytes in hex, or "" when
@@ -159,7 +198,11 @@ func (l *link) upstreamPID() int {
 func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss, _ := req.GetSession().(*mcp.ServerSession)
-		if ss != nil {
+		// The SDK closes a stateless request's session once the handler
+		// returns, so a shared link that adopted one would end with the
+		// first request; it serves each request under the session that
+		// request came on instead.
+		if ss != nil && !l.shared {
 			l.adopt(ss)
 		}
 		l.logRequest(ss, method, req.GetParams())
@@ -218,7 +261,11 @@ func (l *link) awaitUpstream(u *upstream) {
 // finish closes whichever side is still open, logs the upstream's exit and
 // unregisters the link. It runs at most once per link, and the link stays
 // registered until its upstream has actually exited, so Serve's shutdown
-// waits for a teardown that is already under way.
+// waits for a teardown that is already under way. The shared link's
+// downstream is every session of its proxy server rather than one, and is
+// closed once the exit is logged: those sessions sit on listen streams an
+// exited upstream will never speak on again, and closed, their clients can
+// listen again, against the link rebuilt in its place.
 func (l *link) finish() {
 	l.finishOnce.Do(func() {
 		l.mu.Lock()
@@ -242,6 +289,11 @@ func (l *link) finish() {
 			}
 			l.b.logger.Info("upstream process exited", attrs...)
 		}
+		if l.shared {
+			for ss := range l.proxy().Sessions() {
+				_ = ss.Close()
+			}
+		}
 		l.b.forget(l)
 		close(l.done)
 	})
@@ -257,6 +309,14 @@ func (l *link) reclaim() {
 		return
 	}
 	_ = down.Close()
+	<-l.done
+}
+
+// release ends the shared link, which no session ever ends: its upstream is
+// closed directly, and the link is awaited the way reclaim awaits a session
+// link's, since finish runs from the upstream's exit.
+func (l *link) release() {
+	l.upstream().Close()
 	<-l.done
 }
 
@@ -349,7 +409,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := callToolParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.CallTool(ctx, q)
 		})
@@ -361,7 +421,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := getPromptParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.GetPrompt(ctx, q)
 		})
@@ -373,7 +433,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := readResourceParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(ctx, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+		return l.relayMRTR(ctx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
 			q.InputResponses, q.RequestState = responses, state
 			return u.session.ReadResource(ctx, q)
 		})
@@ -393,8 +453,9 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 // and a modern downstream gets every result as it came and retries itself.
 // A result that reports input required while carrying neither requests nor
 // state is the upstream shedding load, which a legacy client can only be
-// told by an error, as is reaching maxInputRounds.
-func (l *link) relayMRTR(ctx context.Context, responses mcp.InputResponseMap, state string, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
+// told by an error, as is reaching maxInputRounds. ss is the session the
+// request came from, which is what decides for a shared link.
+func (l *link) relayMRTR(ctx context.Context, ss *mcp.ServerSession, responses mcp.InputResponseMap, state string, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
 	for round := 1; ; round++ {
 		res, err := call(responses, state)
 		if err != nil {
@@ -404,7 +465,7 @@ func (l *link) relayMRTR(ctx context.Context, responses mcp.InputResponseMap, st
 		if !ok {
 			return res, nil
 		}
-		down, err := l.downstream()
+		down, err := l.downstreamFor(ss)
 		if err != nil {
 			return nil, err
 		}
@@ -460,6 +521,20 @@ func inputRequired(res mcp.Result) (inputRequest, bool) {
 func downstreamIsModern(ss *mcp.ServerSession) bool {
 	p := ss.InitializeParams()
 	return p != nil && p.ProtocolVersion >= minProtocolVersion
+}
+
+// downstreamFor returns the session an input-required result is decided for
+// when the request came from ss: a shared link serves every request under the
+// session it arrived on and has adopted none, so that session is its
+// downstream, while a session link's is the one it adopted.
+func (l *link) downstreamFor(ss *mcp.ServerSession) (*mcp.ServerSession, error) {
+	if l.shared {
+		if ss == nil {
+			return nil, errNoDownstream
+		}
+		return ss, nil
+	}
+	return l.downstream()
 }
 
 // fulfilInputRequests asks the downstream session to answer each of
@@ -675,6 +750,18 @@ func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOpti
 	if caps.Sampling != nil {
 		opts.CreateMessageHandler = l.createMessage
 	}
+	l.relayNotifications(opts)
+	return opts
+}
+
+// sharedClientOptions is the upstream client's options for the shared link.
+// The client is mt itself with no capabilities: a stateless server cannot
+// relay an upstream's requests to the client, so no elicitation or sampling
+// handler is set, and the downstream client's identity and capabilities
+// reach the upstream in each request's _meta instead. The notification
+// handlers are the link's, as for every upstream.
+func (l *link) sharedClientOptions() *mcp.ClientOptions {
+	opts := &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}}
 	l.relayNotifications(opts)
 	return opts
 }
