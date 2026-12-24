@@ -122,6 +122,7 @@ mcps:
 - 校验错误的信息要带条目序号或名称和字段名。
 - `mcps` 缺失或为空视为配置错误：没有桥可跑，直接报错退出。
 - 子进程的环境变量 = mt 自己的环境变量，再叠加 `env` 里给出的键值（同名以配置为准）。
+- `args` 的每一项按 YAML 规则解析：以保留字符 `@`（或反引号）开头的值必须加引号，例如 `npx` 的包名要写成 `"@modelcontextprotocol/server-everything@2.5.0"`，否则解码报 `found character that cannot start any token`（联调时踩到，见第 11 节）。
 - 命令行沿用脚手架的 `--config` 参数。未指定时找 `$HOME/.mt.yaml`。找不到文件时报错退出，并在信息里列出找过的路径。
 
 ### 5.2 整体结构
@@ -154,6 +155,8 @@ mcps:
   - `id` 为 `null`。
   - 消息里说明这座桥是无状态的，要服务旧协议客户端需要把 `stateless` 设为 `false`。
 - **有状态桥**：`Mcp-Method` 请求头是 `server/discover` → 返回 400，响应体是纯文本，说明这座桥只服务旧协议版本。
+
+两种拒绝都不记日志（日志清单见 5.9，只有鉴权失败记 warn），被拒绝的请求也不会启动上游进程。排查“客户端连不上”时，先看客户端收到的 400 响应体。
 
 为什么不让 SDK 自己处理这两件事：
 
@@ -259,7 +262,7 @@ mcps:
 **需要空结果的方法**：`ping`、`logging/setLevel`、`resources/subscribe`、`resources/unsubscribe`、`subscriptions/listen` 的结果类型在 SDK 里未导出，中间件不能自己构造。这些方法不替换结果，由 SDK 默认处理器产生结果，转发放在副作用里：
 
 - `ping`：上游腿是旧协议时先调 `ClientSession.Ping`，出错就返回错误，成功再调 `next`。上游腿是新协议时不转发（新版协议已移除 `ping`）。
-- `logging/setLevel`：上游腿是旧协议时调 `SetLoggingLevel`，再调 `next`。
+- `logging/setLevel`：上游腿是旧协议时调 `SetLoggingLevel`，再调 `next`。上游腿是新协议时只调 `next`，因为新协议没有会话级的日志级别：级别由每个请求在 `_meta` 里声明（`io.modelcontextprotocol/logLevel`），没声明的请求收不到日志通知。所以旧协议客户端设置的级别到不了新协议腿的上游，双代上游经有状态桥时不会发日志通知（联调证实，见第 11 节）。
 - 订阅：通过 `ServerOptions.SubscribeHandler` 和 `UnsubscribeHandler` 转发到 `ClientSession.Subscribe` 和 `Unsubscribe`。统一传上游会话的生命周期 `ctx`。注意 SDK 的 `Subscribe` 在新协议腿上是非阻塞的，自己派生 `ctx` 去开监听流，并且对同一个 URI 幂等；`Unsubscribe` 则会直接取消该 URI 的上游监听。所以共用上游时，`Unsubscribe` 之前必须先看引用计数（见 5.7）。
 
 ### 5.6 上游到下游：通知与请求
@@ -278,6 +281,7 @@ mcps:
 - 查不到 token 的通知（上游没带 token 的日志消息）：
   - 有状态模式：上游与下游会话一一对应，直接发给这个会话。
   - 无状态模式：丢弃，并记一条 debug 日志。
+  - 联调证实参考 server 发的日志通知就是这一种（第 11 节）：它用 TypeScript SDK 按请求发日志，`notifications/message` 不引用请求的进度 token，即使请求带了也查不到。所以无状态桥上它的日志通知到不了客户端；进度通知能到，因为上游把它写在 `params.progressToken` 里。
 - 实施中补充的机制（任务 8）：SDK 的客户端把上游的响应就地交付给等待中的调用，却把响应之前到达的通知排队交给另一个 goroutine。所以代理在释放登记项之前，先等上游连接上“已读取”和“已处理”的请求数与通知数持平，上限 1 秒；超时后把两者对齐，免得一条被 SDK 丢弃的消息让之后的调用反复等待。释放的登记项去掉其中的 `ctx` 后再保留一段（每个链接最多 256 条），迟到的通知仍能把 token 还原成下游的值，并走会话的独立流。代理生成的 token 带每个链接独有的随机前缀，不可猜测。
 
 **上游发起的请求**（旧协议上游用 JSON-RPC 请求向客户端要东西）。只有在“有状态模式且上游腿是旧协议”时才有明确的转发对象：
@@ -326,8 +330,8 @@ mcps:
 | 桥的模式 | 接纳的 HTTP 客户端 | stdio 上游 | 结果 |
 | --- | --- | --- | --- |
 | `stateless: false` | 只接旧协议客户端 | 旧协议 | 可用，包括上游发起的提问、采样、根目录请求。 |
-| `stateless: false` | 只接旧协议客户端 | 新协议或双代 | 可用。上游返回“需要输入”的结果时，代理替旧客户端把它转成 `elicitation/create` 等请求，拿到答复后带着 `inputResponses` 重新转发（见 5.5）。 |
-| `stateless: true` | 只接新协议客户端 | 新协议或双代 | 可用。 |
+| `stateless: false` | 只接旧协议客户端 | 新协议或双代 | 可用。上游返回“需要输入”的结果时，代理替旧客户端把它转成 `elicitation/create` 等请求，拿到答复后带着 `inputResponses` 重新转发（见 5.5）。例外：上游的日志通知到不了客户端（见 5.5 的 `logging/setLevel`）。 |
+| `stateless: true` | 只接新协议客户端 | 新协议或双代 | 可用。例外：上游的日志通知到不了客户端（见 5.6）。 |
 | `stateless: true` | 只接新协议客户端 | 旧协议 | 工具、提示、资源可用。上游要发起采样、提问或读根目录时会失败：上游发来的是 JSON-RPC 请求，而 SDK 的无状态服务端禁止向客户端发请求，也没有把它转成 MRTR 的途径。 |
 
 不属于本模式的客户端在 HTTP 层就被拒绝（见 5.3）。上游是哪一代由 5.4 的顺序自动判断，双代上游在两种模式下都走新协议腿。
@@ -337,6 +341,7 @@ mcps:
 - `slog` 文本格式，输出到 stderr。
 - Info 级别：桥启动（名称、监听地址、模式）；上游进程启动和退出（名称、pid、退出状态）；鉴权失败。
 - Debug 级别（`--debug` 开启）：每个下游请求的方法和名称，在转发中间件里记录。不用 SDK 的 `OnRequestSummary` 回调，因为它只给方法和请求 ID，没有工具名。
+- SDK 自己的会话日志也在 Info 级别：`NewStreamableHTTPHandler` 通过 `StreamableHTTPOptions.Logger` 用桥的 logger 记 `server connecting`、`server session connected`、`session initialized`、`client log level set`、`server session disconnected`，不带 `bridge` 属性。有状态模式每个会话四五条，无状态模式每个请求两三条（会话 ID 为空串）。上面的清单没有列它们；要降级得给 SDK 传一个把 Info 映射成 Debug 的 handler，本次没有做。
 - 永远不记录：token、工具参数、请求体。
 - 配置文件对其它用户可读时输出一条 warn，不阻止启动。
 - 收到 SIGINT 或 SIGTERM：停止接受新连接（带超时的 `Shutdown`），关闭所有下游会话和上游进程，然后退出。
@@ -367,6 +372,8 @@ mcps:
 - 对“不回应未知方法”的旧上游，每个桥的第一次连接最长要等 60 秒才换直接握手。这段时间里最早的请求可能在客户端一侧超时，之后恢复正常。
 - 只支持静态 bearer token。需要 OAuth 的客户端连不上。
 - mt 被 SIGKILL 时子进程可能残留。
+- 上游的日志通知（`notifications/message`）只在“有状态桥 + 仅旧协议上游”时能到客户端（走会话的独立流，有测试）。有状态桥配双代上游时，旧协议客户端的 `logging/setLevel` 到不了新协议腿（见 5.5）；无状态桥上，这类通知不引用进度 token，只能丢弃（见 5.6）。
+- 协议代际不匹配的客户端只在 HTTP 层得到 400，mt 不为这次拒绝记日志；日志里的 warn 只来自鉴权失败（见 5.3）。
 
 ## 8. 留给实施者的决定
 
@@ -425,7 +432,7 @@ mcps:
 
 关闭：mt 收到 SIGTERM 后没有残留的子进程。
 
-除了自动化测试，还要用真实的 `npx` 类 stdio server 和一个真实的 HTTP MCP 客户端做一次端到端联调，两种模式各一遍。
+除了自动化测试，还要用真实的 `npx` 类 stdio server 和一个真实的 HTTP MCP 客户端做一次端到端联调，两种模式各一遍。联调已于 2026-12-25 完成，记录见第 11 节。
 
 ## 10. 设计者做的提议（供复核）
 
@@ -462,6 +469,51 @@ mcps:
 18. 请求级的 Debug 日志改在转发中间件里记录（见 5.9）。
 19. 无状态模式开启 `PropagateRequestCancellation`（见 5.3）。这一处改变了行为：不开的话，无状态桥上客户端取消请求不会传到上游。
 20. 实施中核实并修正的表述（见 5.7）：SDK 在代理的中间件之前就拒绝 `initialize` 之前的请求，应答是带 JSON-RPC 错误的 SSE 响应，会话随即关闭。对外行为没有变化。
+
+## 11. 端到端联调记录（2026-12-25）
+
+真实二进制、真实 stdio server、真实 HTTP 客户端，按实施计划任务 12 的步骤跑一遍。临时目录在仓库之外；配置里两个桥指向同一个 server，一个 `stateless: false`，一个 `stateless: true`，各用一个端口和一个本地随意生成的 token，`listen` 绑在 `127.0.0.1`。
+
+**软件与版本。**
+
+| 角色 | 软件 | 版本 |
+| --- | --- | --- |
+| mt | 本仓库 `go build` | f2f7b6c；修复 c556825 之后复核了鉴权日志 |
+| 上游 | `npx -y @modelcontextprotocol/server-everything` | 2.5.0。双代：应答 `server/discover`（`supportedVersions` 为 `["2026-07-28"]`），也接受 `initialize`，所以 mt 的上游腿是新协议 |
+| HTTP 客户端 | `npx @modelcontextprotocol/inspector --cli`，不依赖 Go SDK | 2.20.0 |
+| HTTP 客户端 | curl 手造请求 | 8.24.0 |
+| 运行环境 | node / npm | 26.15.0 / 12.2.3 |
+
+**哪个客户端验证了哪个端口。**
+
+| 端口 | Inspector CLI 2.20.0 | curl |
+| --- | --- | --- |
+| 有状态（`stateless: false`） | 默认（旧协议）和 `--protocol-era auto`：`tools/list` 列出 23 个工具，`tools/call` 的 `echo`、`get-tiny-image` 成功 | `initialize` 200 并拿到 `Mcp-Session-Id`，会话内 `tools/call`，DELETE 204 |
+| 无状态（`stateless: true`） | 默认：被 400 -32022 拒绝；`--protocol-era modern` 和 `auto`：`tools/list`、`tools/call` 成功 | `server/discover`、`tools/call`（带 `MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 和 `_meta` 三元组）、`subscriptions/listen` 流 |
+
+Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它发的是不带 `MCP-Protocol-Version` 的 `initialize`，无状态桥按 5.3 回 400 -32022。这是客户端的默认值，不是 mt 的缺陷；同一个 CLI 加 `--protocol-era modern` 就能连上。`auto` 模式先发 `server/discover`，有状态桥回纯文本 400 后它回退到 `initialize`，正是 5.3 依赖的形状，所以 `auto` 两种模式都能连。
+
+**步骤与结果。**
+
+1. 构建并准备：`go build` 进临时目录。第一次启动时配置里的 `- @modelcontextprotocol/server-everything@2.5.0` 被 YAML 拒绝（`found character that cannot start any token`），加引号后启动，两座桥各记一条 `bridge listening`。已写进 5.1。
+2. 两种模式联调：两个端口都列出 23 个工具并成功调用（见上表）。mt 的 stderr 里有带 `[name] ` 前缀的上游日志（`Starting default (STDIO) server...`）和 `upstream process started pid=…`；`--debug` 下每个请求一行 `method=… name=…`，没有参数。
+3. 鉴权与模式检查：去掉 `--header` 后两个端口上 Inspector 都以退出码 3（`auth_required`）结束，mt 各记一条 warn。curl 不带凭证得 401 加 `Bearer realm="mt"`，带错凭证得 401 加 `error="invalid_token"`。不带 `MCP-Protocol-Version` 的 `initialize` 打无状态端口得 400，响应体 `id: null`、`code: -32022`、`data.requested: "2025-03-26"`、消息含 `stateless`。这些被拒绝的请求都没有启动上游。
+4. 进程回收：Inspector 每次运行自己结束会话，mt 日志里对应一条 `upstream process exited … reason=closed`。curl 开的有状态会话用日志里的 `Mcp-Session-Id` 发 DELETE（204），它的整棵进程树随之消失。经 `npx` 启动的上游有三层：`npm exec` → `sh -c` → `node`；mt 只关自己启动的那一层（关 stdin、SIGTERM），三层都随之退出，没有残留。SIGTERM 和 SIGINT 各试一次（有状态会话和无状态共享上游都开着）：mt 退出码 0，每座桥的上游都记了 `reason=closed`，事先记下的全部后代 pid 都已不在。
+
+**联调中发现的与设计不一致之处。**
+
+- 鉴权失败的 warn 没有桥名（只有 `component=bridge` 和客户端地址），与 5.3 不符：两个桥的 warn 分不清是哪个端口被探测。已修复（c556825）：`bearerAuth` 多一个桥名参数，补了单元测试。
+- SDK 的会话日志以 Info 级别出现在 mt 的 stderr 里，5.9 的清单没有列，无状态模式下每个请求两三行。已写进 5.9；没有降级，那是设计决定。
+- 上游的日志通知到不了客户端：双代上游经有状态桥时，旧协议客户端的 `logging/setLevel` 到不了新协议腿；无状态桥上日志通知不引用进度 token，只能丢弃。已写进 5.5、5.6、5.8 和第 7 节。
+- 新协议的 `tools/call` 必须带 `Mcp-Name` 头，否则 SDK 回 400 -32020（`missing required Mcp-Name header`）。手造新协议客户端时要注意；Inspector 自己会带。
+
+**其它观察。**
+
+- 上游的 `get-env` 工具返回它的整个环境：两个 token 都不在其中，也没有任何名字带 `Authorization` 或 `Bearer` 的变量（第 6 节的承诺）。
+- 进度通知在两种模式都到了请求自己的响应流，带着客户端原来的 token；`trigger-list-changed` 发出的 `notifications/tools/list_changed` 到了无状态端口上开着的 `subscriptions/listen` 流。
+- Inspector CLI 的非交互模式不声明 elicitation 能力，`trigger-elicitation-request` 得到上游的 -32021 错误，原样到达客户端（退出码 5，`jsonRpcCode: -32021`）。
+- Inspector 把无状态端口的 400 归为通用错误（退出码 1，`code: "error"`），因为失败发生在连接阶段而不是某个方法上；鉴权失败才是退出码 3。
+- 端口被占时 mt 报 `bridge <name>: listen <addr>: … bind: address already in use` 并以退出码 1 结束（5.2 的行为，顺手撞到的）。
 
 ## 附：SDK v1.9.1 里的依据
 

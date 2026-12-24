@@ -512,7 +512,7 @@ Expected: FAIL，编译错误 `undefined: bearerAuth`
 
 - [ ] **Step 3: 实现**
 
-- `bearerAuth`：按 Global Constraints 解析和比较。失败时记一条 warn（`bridge`、客户端地址），不含凭证。
+- `bearerAuth`：按 Global Constraints 解析和比较。失败时记一条 warn（桥名 `bridge=<name>`、客户端地址），不含凭证。
 - `checkMode`：无状态桥的版本比较是字符串比较（`YYYY-MM-DD` 格式可以直接比）。400 的 JSON 响应用 `mcp.UnsupportedProtocolVersionData` 序列化 `data`。
 
 - [ ] **Step 4: 运行，确认通过**
@@ -2203,6 +2203,8 @@ npx @modelcontextprotocol/inspector --cli --transport http --server-url http://1
 ```
 
 Expected: 两个端口都列出工具并成功调用；mt 的 stderr 里能看到上游进程启动的日志。
+
+联调后补记（2026-12-25）：Inspector CLI 2.20.0 的 `--protocol-era` 默认是 `legacy`，上面的命令打无状态端口会按设计得到 400 -32022；无状态端口要加 `--protocol-era modern`（`auto` 则两种端口都能连）。详见设计第 11 节。
 
 - [ ] **Step 3: 确认鉴权和模式检查对真实客户端生效**
 
