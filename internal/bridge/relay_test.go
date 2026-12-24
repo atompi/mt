@@ -261,3 +261,40 @@ func TestRestoreTokenRestoresTheDownstreamSide(t *testing.T) {
 		t.Error("a released token restored")
 	}
 }
+
+// A forwarded request's _meta carries the protocol version of the upstream
+// leg, not the downstream's: the SDK client injects its own leg's version
+// only where the key is absent, so the strip in forwardedMeta is what keeps a
+// legacy upstream leg from seeing the modern version a stateless client
+// declared, and a modern leg from seeing nothing where a legacy client
+// declared nothing.
+func TestForwardedMetaCarriesTheUpstreamLegsProtocolVersion(t *testing.T) {
+	const key = "io.modelcontextprotocol/protocolVersion"
+	report := func(t *testing.T, stateless bool, behavior string) map[string]any {
+		t.Helper()
+		env := startBridge(t, behavior, stateless, nil)
+		var cs *mcp.ClientSession
+		if stateless {
+			cs = connectModern(t, env, nil)
+		} else {
+			cs = connectLegacy(t, env, nil)
+		}
+		defer cs.Close()
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(testutil.Call(t, context.Background(), cs, "echo", map[string]any{"report_meta": true})), &meta); err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	// A modern client on a legacy upstream leg: the SDK injects nothing on
+	// that leg, so the strip is all that keeps the client's 2026-07-28 from
+	// riding along as if it were the leg's own.
+	if got, ok := report(t, true, testutil.Legacy)[key]; ok {
+		t.Errorf("a legacy upstream leg saw protocolVersion %v, want none", got)
+	}
+	// A legacy client, which declares no version in _meta, on a modern
+	// upstream leg: the leg's version is injected.
+	if got := report(t, false, testutil.Dual)[key]; got != "2026-07-28" {
+		t.Errorf("a modern upstream leg saw protocolVersion %v, want its own 2026-07-28", got)
+	}
+}
