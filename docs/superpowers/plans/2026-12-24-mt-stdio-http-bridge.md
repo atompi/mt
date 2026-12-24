@@ -2049,7 +2049,8 @@ func TestServe_OneBridgeFailingDoesNotAffectOthers(t *testing.T) {
 func writeConfig(t *testing.T, behavior string, perm fs.FileMode) (path string, addr string) {
 	t.Helper()
 	cmd, args, env := testutil.Command(behavior, t.TempDir())
-	addr = "127.0.0.1:" + port // `_, port, _ := net.SplitHostPort(testutil.FreePort(t))`
+	_, port, _ := net.SplitHostPort(testutil.FreePort(t))
+	addr = "127.0.0.1:" + port
 	doc := fmt.Sprintf("mcps:\n- name: abc\n  listen: %s\n  token: secret\n  cmd: %s\n  args:\n", addr, cmd)
 	for _, a := range args {
 		doc += "  - " + a + "\n"
@@ -2159,6 +2160,11 @@ Expected: FAIL，编译错误 `undefined: Serve` / `undefined: run`
   - 持久参数 `--config`（配置文件路径，默认 `$HOME/.mt.yaml`）和 `--debug`。去掉 viper 的初始化和全部引用。
   - `run`：解析路径 → 文件不存在时返回 `config file not found: <path>` → 权限对其它用户可读（`perm&0o077 != 0`）时记 warn → `config.Load` → 按级别建 `slog` 文本 logger 写到 `stderr`（`debug` 为真用 `LevelDebug`，否则 `LevelInfo`）→ `bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger, Stderr: stderr})`。
   - `Execute` 里用 `signal.NotifyContext` 把 SIGINT 和 SIGTERM 转成 ctx 取消。
+- 控制者在本任务实施中补充的几点（裁定见台账）：
+  1. 关闭“已绑定但还没服务”的监听，用的是包内未导出的 `(*Bridge).releaseListener`，没有走“用已取消的 ctx 调 `Serve`”的绕路。
+  2. `cmd` 包的测试自带 `TestMain`，转给 `testutil.IsHelper` / `testutil.RunHelper`，和 `internal/bridge/main_test.go` 一样，因为夹具就在测试二进制里。
+  3. 轮询日志缓冲区的测试要配一把锁：logger、上游 stderr 和测试 goroutine 共用同一个缓冲区。
+  4. 留给最终评审的小问题：`TestServe_OneBridgeFailingDoesNotAffectOthers` 在 `Serve` 起 goroutine 后立刻连接，抢在绑定之前会偶发失败；两条 `TestServe_` 传 `nil` 选项，`-v` 下日志会到 stderr。
 
 - [ ] **Step 4: 运行，确认通过**
 
