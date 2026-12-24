@@ -45,7 +45,7 @@ const (
 	stderrLine = "upstream stderr line"
 )
 
-var ToolNames = []string{"add_tool", "crash", "echo", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "slow", "touch"}
+var ToolNames = []string{"add_tool", "crash", "echo", "elicit_forever", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "shed", "slow", "touch"}
 
 // Command describes the current test binary re-executed as the upstream
 // helper, in the same shape as config.Bridge.
@@ -181,6 +181,8 @@ func newServer(behavior string) *mcp.Server {
 	})
 	add("elicit_legacy", toolElicitLegacy)
 	add("elicit_mrtr", toolElicitMRTR)
+	add("elicit_forever", toolElicitForever)
+	add("shed", toolShed)
 	add("roots", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		ss := req.GetSession().(*mcp.ServerSession)
 		res, err := ss.ListRoots(ctx, &mcp.ListRootsParams{})
@@ -393,6 +395,22 @@ func toolElicitMRTR(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToo
 		return nil, fmt.Errorf("input response q is %T, want *mcp.ElicitResult", response)
 	}
 	return textResult(elicitText(res.Action, res.Content)), nil
+}
+
+// toolElicitForever asks for input on every round, whatever came back, so a
+// client's retry loop can only end at its round limit.
+func toolElicitForever(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{
+		InputRequests: mcp.InputRequestMap{"q": elicitParams("again")},
+		RequestState:  "s1",
+	}, nil
+}
+
+// toolShed is a server shedding load in the SEP-2322 way: a result that
+// reports input required but asks for nothing. The SDK labels it so because
+// the request map is present, empty as it is.
+func toolShed(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{}}, nil
 }
 
 func serveSilent() error {

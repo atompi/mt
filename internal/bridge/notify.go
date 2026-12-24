@@ -15,6 +15,7 @@ import (
 const (
 	methodSubscribe   = "resources/subscribe"
 	methodUnsubscribe = "resources/unsubscribe"
+	methodListRoots   = "roots/list"
 
 	notifyProgress        = "notifications/progress"
 	notifyLog             = "notifications/message"
@@ -39,6 +40,10 @@ const (
 var settleTimeout = time.Second
 
 var errSentinel = errors.New("mt's sentinel feature is never served")
+
+// errNoDownstream is the answer to an upstream's request that arrives while
+// the link has no downstream session to relay it to.
+var errNoDownstream = errors.New("no downstream session to relay the upstream's request to")
 
 // relayNotifications sets on opts the handlers that carry the upstream's
 // notifications to this link's downstream session. They advertise no
@@ -79,6 +84,19 @@ func (l *link) route(ctx context.Context, kind string, p mcp.Params) (down *mcp.
 		return nil, nil, false
 	}
 	return down, ctx, true
+}
+
+// downstream returns the link's downstream session, which is where an
+// upstream's request is relayed to. Unlike a notification it must be
+// answered, so a link without one is an error rather than a drop.
+func (l *link) downstream() (*mcp.ServerSession, error) {
+	l.mu.Lock()
+	down := l.down
+	l.mu.Unlock()
+	if down == nil {
+		return nil, errNoDownstream
+	}
+	return down, nil
 }
 
 func (l *link) upstreamProgress(ctx context.Context, req *mcp.ProgressNotificationClientRequest) {
@@ -163,6 +181,59 @@ func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error
 		return errNoUpstream(methodUnsubscribe)
 	}
 	return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
+}
+
+// elicit relays the upstream's elicitation/create to the downstream session,
+// which answers it or returns the SDK's error for a session that cannot: a
+// modern one, where server-initiated requests are forbidden, or one that
+// never declared the capability. ctx is the upstream connection's; the SDK
+// runs this handler on its own, not under the downstream request the
+// elicitation serves.
+func (l *link) elicit(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	down, err := l.downstream()
+	if err != nil {
+		return nil, err
+	}
+	return down.Elicit(ctx, req.Params)
+}
+
+// createMessage relays the upstream's sampling/createMessage the way elicit
+// relays elicitation/create.
+func (l *link) createMessage(ctx context.Context, req *mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
+	down, err := l.downstream()
+	if err != nil {
+		return nil, err
+	}
+	return down.CreateMessage(ctx, req.Params)
+}
+
+// relayRootsList is a receiving middleware for the upstream client that
+// answers roots/list from the downstream session's roots instead of the
+// client's own, which are empty. Only a downstream that declared the roots
+// capability is asked; otherwise the SDK's handler refuses the method the
+// upstream's client never advertised.
+func (l *link) relayRootsList(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if method != methodListRoots {
+			return next(ctx, method, req)
+		}
+		down, err := l.downstream()
+		if err != nil {
+			return nil, err
+		}
+		if !declaredRoots(down) {
+			return next(ctx, method, req)
+		}
+		return down.ListRoots(ctx, req.GetParams().(*mcp.ListRootsParams))
+	}
+}
+
+// declaredRoots reports whether the downstream client declared the roots
+// capability at initialize, which is what lets the upstream's client
+// advertise roots at all.
+func declaredRoots(ss *mcp.ServerSession) bool {
+	p := ss.InitializeParams()
+	return p != nil && p.Capabilities != nil && p.Capabilities.RootsV2 != nil
 }
 
 // inbound tracks how far the SDK has got with the requests and notifications

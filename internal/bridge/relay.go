@@ -43,7 +43,17 @@ const (
 	// SDK's handler goroutine lags the read loop that retires a response by
 	// microseconds, not by hundreds of calls.
 	retiredTokenLimit = 256
+
+	// maxInputRounds bounds the rounds one downstream request may make
+	// through an upstream that keeps asking for input; it is the SDK's own
+	// limit for the loop it runs.
+	maxInputRounds = 10
 )
+
+// errBusy answers a result that reports input required but carries neither
+// requests nor a state: the upstream is shedding load, and a legacy client
+// could act on the error, not on the result.
+var errBusy = errors.New("the server is busy, retry later")
 
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the
@@ -262,7 +272,7 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 	if !ok || params == nil {
 		return next(ctx, methodInitialize, req)
 	}
-	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.b.memo, l.b.opts.ConnectTimeout, l.b.opts.Stderr)
+	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.relayRootsList, l.b.memo, l.b.opts.ConnectTimeout, l.b.opts.Stderr)
 	if err != nil {
 		l.b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", l.b.cfg.Name, "error", err)
 		return nil, err
@@ -324,6 +334,10 @@ func (l *link) forwardSetLoggingLevel(ctx context.Context, next mcp.MethodHandle
 	return next(ctx, methodSetLoggingLevel, req)
 }
 
+// forward relays a request to the upstream. The methods that may come back
+// asking for input go through relayMRTR, so the token an upstream's progress
+// notifications quote stays registered for every round, and the barrier
+// before the response runs once, before the final result goes downstream.
 func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	u := l.upstream()
 	if u == nil {
@@ -335,7 +349,10 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := callToolParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return u.session.CallTool(ctx, q)
+		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+			q.InputResponses, q.RequestState = responses, state
+			return u.session.CallTool(ctx, q)
+		})
 	case *mcp.ListToolsParams:
 		return u.session.ListTools(ctx, listToolsParams(p))
 	case *mcp.ListPromptsParams:
@@ -344,7 +361,10 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := getPromptParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return u.session.GetPrompt(ctx, q)
+		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+			q.InputResponses, q.RequestState = responses, state
+			return u.session.GetPrompt(ctx, q)
+		})
 	case *mcp.ListResourcesParams:
 		return u.session.ListResources(ctx, listResourcesParams(p))
 	case *mcp.ListResourceTemplatesParams:
@@ -353,11 +373,130 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := readResourceParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return u.session.ReadResource(ctx, q)
+		return l.relayMRTR(ctx, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
+			q.InputResponses, q.RequestState = responses, state
+			return u.session.ReadResource(ctx, q)
+		})
 	case *mcp.CompleteParams:
 		return u.session.Complete(ctx, completeParams(p))
 	}
 	return next(ctx, method, req)
+}
+
+// relayMRTR runs a multi round-trip call on behalf of a legacy downstream
+// session, which cannot fulfil an input-required result itself; the SDK's
+// own loop for such clients sits inside the proxy's middleware and never
+// sees a forwarded result. Each round hands call the answers and the request
+// state of the round before, none to begin with. A result that asks for no
+// input is final, and a modern downstream gets every result as it came and
+// retries itself. A result that reports input required while carrying
+// neither requests nor state is the upstream shedding load, which a legacy
+// client can only be told by an error, as is reaching maxInputRounds.
+func (l *link) relayMRTR(ctx context.Context, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
+	var responses mcp.InputResponseMap
+	var state string
+	for round := 1; ; round++ {
+		res, err := call(responses, state)
+		if err != nil {
+			return nil, err
+		}
+		ask, ok := inputRequired(res)
+		if !ok {
+			return res, nil
+		}
+		down, err := l.downstream()
+		if err != nil {
+			return nil, err
+		}
+		if downstreamIsModern(down) {
+			return res, nil
+		}
+		if len(ask.requests) == 0 && ask.state == "" {
+			return nil, errBusy
+		}
+		if round >= maxInputRounds {
+			return nil, fmt.Errorf("multi-round-trip: exceeded maximum retries (%d)", maxInputRounds)
+		}
+		if responses, err = l.fulfilInputRequests(ctx, ask.requests); err != nil {
+			return nil, err
+		}
+		state = ask.state
+	}
+}
+
+// inputRequest is what an input-required result asks of the client.
+type inputRequest struct {
+	requests mcp.InputRequestMap
+	state    string
+}
+
+// inputRequired returns what res asks of the client, and false for a result
+// that is final or of a method that has no multi round trips. The three
+// result types expose their requests and state only as fields, so they are
+// told apart by type.
+func inputRequired(res mcp.Result) (inputRequest, bool) {
+	var ask inputRequest
+	var needsInput bool
+	switch r := res.(type) {
+	case *mcp.CallToolResult:
+		ask.requests, ask.state, needsInput = r.InputRequests, r.RequestState, r.NeedsInput()
+	case *mcp.GetPromptResult:
+		ask.requests, ask.state, needsInput = r.InputRequests, r.RequestState, r.NeedsInput()
+	case *mcp.ReadResourceResult:
+		ask.requests, ask.state, needsInput = r.InputRequests, r.RequestState, r.NeedsInput()
+	default:
+		return ask, false
+	}
+	if len(ask.requests) == 0 && ask.state == "" && !needsInput {
+		return ask, false
+	}
+	return ask, true
+}
+
+// downstreamIsModern reports whether the downstream session speaks a protocol
+// version whose clients fulfil input requests and retry themselves. The
+// session's InitializeParams carry the version a legacy client asked for at
+// initialize, or the one a modern client's requests declare in their _meta.
+func downstreamIsModern(ss *mcp.ServerSession) bool {
+	p := ss.InitializeParams()
+	return p != nil && p.ProtocolVersion >= minProtocolVersion
+}
+
+// fulfilInputRequests asks the downstream session to answer each of
+// requests, one at a time rather than the way the SDK fulfils them,
+// concurrently: a legacy session carries them all on the one stream of the
+// request they complete.
+func (l *link) fulfilInputRequests(ctx context.Context, requests mcp.InputRequestMap) (mcp.InputResponseMap, error) {
+	down, err := l.downstream()
+	if err != nil {
+		return nil, err
+	}
+	responses := make(mcp.InputResponseMap, len(requests))
+	for id, ir := range requests {
+		resp, err := fulfilInputRequest(ctx, down, ir)
+		if err != nil {
+			return nil, fmt.Errorf("multi-round-trip: fulfilling input request %q: %w", id, err)
+		}
+		responses[id] = resp
+	}
+	return responses, nil
+}
+
+// fulfilInputRequest asks down to answer one input request with the
+// server-to-client call its type names.
+func fulfilInputRequest(ctx context.Context, down *mcp.ServerSession, ir mcp.InputRequest) (mcp.InputResponse, error) {
+	switch p := ir.(type) {
+	case *mcp.ElicitParams:
+		return down.Elicit(ctx, p)
+	case *mcp.CreateMessageParams:
+		return down.CreateMessage(ctx, p)
+	case *mcp.CreateMessageWithToolsParams:
+		return down.CreateMessageWithTools(ctx, p)
+	case *mcp.ListRootsParams:
+		return down.ListRoots(ctx, p)
+	default:
+		return nil, fmt.Errorf("unknown input request type: %T", ir)
+	}
 }
 
 // errNoUpstream is the answer to a request that needs the upstream before
@@ -531,21 +670,13 @@ func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOpti
 	}
 	opts := &mcp.ClientOptions{Capabilities: caps}
 	if caps.Elicitation != nil {
-		opts.ElicitationHandler = refuseElicitation
+		opts.ElicitationHandler = l.elicit
 	}
 	if caps.Sampling != nil {
-		opts.CreateMessageHandler = refuseSampling
+		opts.CreateMessageHandler = l.createMessage
 	}
 	l.relayNotifications(opts)
 	return opts
-}
-
-func refuseElicitation(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-	return nil, errors.New("mt does not forward elicitation yet")
-}
-
-func refuseSampling(context.Context, *mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
-	return nil, errors.New("mt does not forward sampling yet")
 }
 
 // mirrorInitialize replaces the proxy's placeholder identity in res with the
