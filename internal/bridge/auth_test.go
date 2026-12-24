@@ -30,7 +30,7 @@ func TestBearerAuth(t *testing.T) {
 			var logs bytes.Buffer
 			called := false
 			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { called = true; w.WriteHeader(http.StatusOK) })
-			h := bearerAuth("secret", slog.New(slog.NewTextHandler(&logs, nil)), next)
+			h := bearerAuth("test", "secret", slog.New(slog.NewTextHandler(&logs, nil)), next)
 			req := httptest.NewRequest(http.MethodPost, EndpointPath, nil)
 			if tt.authorization != "" {
 				req.Header.Set("Authorization", tt.authorization)
@@ -53,5 +53,26 @@ func TestBearerAuth(t *testing.T) {
 				t.Error("an auth failure must be logged")
 			}
 		})
+	}
+}
+
+// TestBearerAuth_LogsTheBridgeName pins that an auth failure names the
+// bridge it was answered for: one process serves several bridges, and the
+// client address alone cannot tell which of them was probed.
+func TestBearerAuth_LogsTheBridgeName(t *testing.T) {
+	for _, authorization := range []string{"", "Bearer wrong-secret"} {
+		var logs bytes.Buffer
+		next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+		h := bearerAuth("everything", "secret", slog.New(slog.NewTextHandler(&logs, nil)), next)
+		req := httptest.NewRequest(http.MethodPost, EndpointPath, nil)
+		req.Header.Set("Authorization", authorization)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: status = %d, want 401", authorization, rec.Code)
+		}
+		if got := logs.String(); !strings.Contains(got, "level=WARN") || !strings.Contains(got, "bridge=everything") {
+			t.Errorf("Authorization %q: log = %q, want a WARN naming bridge=everything", authorization, got)
+		}
 	}
 }

@@ -89,7 +89,7 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	var h http.Handler = mcp.NewStreamableHTTPHandler(b.getServer, sdkOpts)
 	h = http.NewCrossOriginProtection().Handler(h)
 	h = checkMode(cfg.Stateless, h)
-	h = bearerAuth(cfg.Token, o.Logger, h)
+	h = bearerAuth(cfg.Name, cfg.Token, o.Logger, h)
 	mux := http.NewServeMux()
 	mux.Handle(EndpointPath, h)
 	b.server = &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
