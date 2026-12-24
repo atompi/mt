@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -35,6 +36,10 @@ func Load(path string) (Root, error) {
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	if err := dec.Decode(&root); err != nil {
+		if errors.Is(err, io.EOF) {
+			// An empty file, or one holding only comments and directives.
+			return Root{}, fmt.Errorf("config file %s is empty", path)
+		}
 		return Root{}, err
 	}
 	if err := root.Validate(); err != nil {

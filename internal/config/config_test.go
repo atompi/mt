@@ -104,3 +104,15 @@ func TestEnvList(t *testing.T) {
 		t.Fatalf("EnvList() = %q", got)
 	}
 }
+
+// A file with nothing to decode must say so and name itself, rather than
+// surface the decoder's io.EOF.
+func TestLoad_EmptyFileIsAnErrorNamingTheFile(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "comments only": "# nothing configured\n\n"} {
+		path := writeFile(t, content, 0o600)
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "config file "+path+" is empty") {
+			t.Errorf("%s: err = %v, want one naming %s as empty", name, err, path)
+		}
+	}
+}
