@@ -1,0 +1,235 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/atompi/mt/internal/config"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// ErrConnectTimeout reports that an upstream did not finish its connection
+// handshake within the configured timeout.
+var ErrConnectTimeout = errors.New("upstream did not finish connecting in time")
+
+const (
+	// legacyProtocolVersion is the newest version that predates the modern
+	// server/discover flow; it is what the legacy fallback pins.
+	legacyProtocolVersion = "2025-11-25"
+	upstreamClientName    = "mt"
+	upstreamClientVersion = "dev"
+)
+
+// eraMemo remembers that a bridge's upstream only speaks a legacy protocol,
+// letting later connections skip the modern probe. Safe for concurrent use.
+type eraMemo struct {
+	legacy atomic.Bool
+}
+
+func (m *eraMemo) pinned() bool { return m.legacy.Load() }
+
+// upstream is one live connection to a stdio upstream process.
+type upstream struct {
+	session  *mcp.ClientSession
+	prefixer *linePrefixer
+	done     chan struct{}
+
+	mu      sync.Mutex
+	waitErr error
+}
+
+// Legacy reports whether the negotiated upstream protocol predates
+// minProtocolVersion.
+func (u *upstream) Legacy() bool {
+	return u.session.InitializeResult().ProtocolVersion < minProtocolVersion
+}
+
+// Done returns a channel closed once the upstream connection has ended.
+func (u *upstream) Done() <-chan struct{} { return u.done }
+
+// Err returns the error that ended the upstream connection, or nil while it
+// is still connected.
+func (u *upstream) Err() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.waitErr
+}
+
+// Close shuts the upstream down through the SDK's sequence of closing stdin,
+// waiting, then SIGTERM and SIGKILL. It is safe to call more than once.
+func (u *upstream) Close() error {
+	return u.session.Close()
+}
+
+// connectUpstream starts cfg's command and handshakes with it as an MCP
+// client. ctx is the owner's lifetime context, never an HTTP request
+// context. The first attempt lets the SDK probe server/discover; if that
+// times out, a fresh process gets a legacy initialize attempt, and success
+// there is pinned in memo. With memo already pinned, only the legacy attempt
+// is made. clientOpts may be nil for an identity-only client.
+func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+	opts := upstreamClientOptions(clientOpts)
+
+	if memo != nil && memo.pinned() {
+		u, err := dialUpstream(ctx, cfg, opts, legacySessionOptions(), timeout, stderr)
+		if err != nil {
+			return nil, fmt.Errorf("legacy connect: %w", err)
+		}
+		return u, nil
+	}
+
+	u, err := dialUpstream(ctx, cfg, opts, nil, timeout, stderr)
+	if err == nil {
+		return u, nil
+	}
+	first := fmt.Errorf("modern connect: %w", err)
+	if !errors.Is(err, ErrConnectTimeout) {
+		return nil, first
+	}
+	u, err = dialUpstream(ctx, cfg, opts, legacySessionOptions(), timeout, stderr)
+	if err != nil {
+		return nil, errors.Join(first, fmt.Errorf("legacy connect: %w", err))
+	}
+	if memo != nil {
+		memo.legacy.Store(true)
+	}
+	return u, nil
+}
+
+// upstreamClientOptions fills in what every upstream client must carry, and
+// always works on a copy so the caller's options are not mutated.
+func upstreamClientOptions(clientOpts *mcp.ClientOptions) *mcp.ClientOptions {
+	var opts mcp.ClientOptions
+	if clientOpts != nil {
+		opts = *clientOpts
+	}
+	if opts.MultiRoundTrip == nil {
+		opts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
+	}
+	return &opts
+}
+
+func legacySessionOptions() *mcp.ClientSessionOptions {
+	return &mcp.ClientSessionOptions{ProtocolVersion: legacyProtocolVersion}
+}
+
+// dialUpstream performs one connection attempt against a freshly started
+// process, bounded by timeout. On timeout the process is killed and the
+// handshake's own cleanup is awaited before the attempt reports
+// ErrConnectTimeout.
+func dialUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+	cmd := exec.Command(cfg.Cmd, cfg.Args...)
+	cmd.Env = append(os.Environ(), cfg.EnvList()...)
+	prefixer := newLinePrefixer(cfg.Name, stderr)
+	cmd.Stderr = prefixer
+
+	client := mcp.NewClient(&mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}, clientOpts)
+	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{})}
+
+	type connectResult struct {
+		cs  *mcp.ClientSession
+		err error
+	}
+	ch := make(chan connectResult, 1)
+	go func() {
+		cs, err := client.Connect(ctx, transport, sessionOpts)
+		ch <- connectResult{cs, err}
+	}()
+
+	var res connectResult
+	select {
+	case res = <-ch:
+	case <-time.After(timeout):
+		<-transport.started
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+		res = <-ch
+		if res.cs != nil {
+			res.cs.Close()
+		}
+		prefixer.flushPartial()
+		return nil, ErrConnectTimeout
+	}
+	if res.err != nil {
+		prefixer.flushPartial()
+		return nil, res.err
+	}
+	u := &upstream{session: res.cs, prefixer: prefixer, done: make(chan struct{})}
+	go u.await()
+	return u, nil
+}
+
+// startedTransport records when the command has been started, so the connect
+// timeout path can kill the process only after Start wrote cmd.Process on the
+// connect goroutine.
+type startedTransport struct {
+	inner   *mcp.CommandTransport
+	started chan struct{}
+}
+
+func (t *startedTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.inner.Connect(ctx)
+	close(t.started)
+	return conn, err
+}
+
+// await records how the connection ended, drains any trailing partial stderr
+// line, and only then marks the upstream as done.
+func (u *upstream) await() {
+	err := u.session.Wait()
+	u.mu.Lock()
+	u.waitErr = err
+	u.mu.Unlock()
+	u.prefixer.flushPartial()
+	close(u.done)
+}
+
+// linePrefixer prefixes every complete line with [name] before passing it on.
+// Errors from the underlying writer are swallowed so that logging trouble can
+// never break the connection. Its Write is called by the single exec copy
+// goroutine; after the process has been waited for, flushPartial may run on
+// the session wait goroutine, so the two never overlap.
+type linePrefixer struct {
+	name string
+	w    io.Writer
+	pend []byte
+}
+
+func newLinePrefixer(name string, w io.Writer) *linePrefixer {
+	return &linePrefixer{name: name, w: w}
+}
+
+func (p *linePrefixer) Write(b []byte) (int, error) {
+	p.pend = append(p.pend, b...)
+	for {
+		i := bytes.IndexByte(p.pend, '\n')
+		if i < 0 {
+			break
+		}
+		p.emit(p.pend[:i])
+		p.pend = p.pend[i+1:]
+	}
+	return len(b), nil
+}
+
+func (p *linePrefixer) emit(line []byte) {
+	fmt.Fprintf(p.w, "[%s] %s\n", p.name, line)
+}
+
+// flushPartial emits a line the upstream ended without a newline.
+func (p *linePrefixer) flushPartial() {
+	if len(p.pend) == 0 {
+		return
+	}
+	p.emit(p.pend)
+	p.pend = nil
+}
