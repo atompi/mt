@@ -1268,6 +1268,28 @@ func TestStateful_FailedFirstPostLeavesNothingBehind(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("malformed body: status %d", resp.StatusCode)
 	}
+	waitForLinks(t, env, 0) // the SDK rejects both before the proxy's middleware; their links must not linger
+	testutil.WaitLivePIDs(t, env.PidDir, 0)
+}
+
+func TestStateful_ShutdownDuringFirstConnectLeavesNoProcess(t *testing.T) {
+	env := startBridge(t, testutil.Silent, false, func(o *Options) { o.ConnectTimeout = 5 * time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := mustRequest(t, ctx, env, initializeBody, nil)
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	testutil.WaitLivePIDs(t, env.PidDir, 1) // the probing process is up and the client is waiting on it
+	start := time.Now()
+	if err := env.stop(); err != nil {
+		t.Fatalf("Serve returned %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("shutdown took %v while a first connect was in flight", elapsed)
+	}
 	testutil.WaitLivePIDs(t, env.PidDir, 0)
 }
 
