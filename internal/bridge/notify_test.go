@@ -390,3 +390,51 @@ func TestInboundGiveUpWakesItsWaiters(t *testing.T) {
 		t.Error("a waiter on the counters was not woken by giveUp's caught-up path")
 	}
 }
+
+// The prompts and resources kinds of list change reach a legacy client too,
+// each announced exactly once, and the feature is visible afterwards.
+func TestStateful_ForwardsPromptAndResourceListChanged(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	promptsChanged, resourcesChanged := make(chan struct{}, 4), make(chan struct{}, 4)
+	copts := &mcp.ClientOptions{
+		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { promptsChanged <- struct{}{} },
+		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { resourcesChanged <- struct{}{} },
+	}
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx := context.Background()
+	announcedOnce := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		recv(t, ch, what)
+		select {
+		case <-ch:
+			t.Errorf("%s was announced twice", what)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	if got := testutil.Call(t, ctx, cs, "add_prompt", nil); got != "added" {
+		t.Fatalf("add_prompt = %q", got)
+	}
+	announcedOnce(promptsChanged, "a prompts/list_changed notification")
+	prompts, err := cs.ListPrompts(ctx, nil)
+	if err != nil || len(prompts.Prompts) != 2 {
+		t.Errorf("prompts after the change = %+v, %v, want the added one listed", prompts, err)
+	}
+
+	if got := testutil.Call(t, ctx, cs, "add_resource", nil); got != "added" {
+		t.Fatalf("add_resource = %q", got)
+	}
+	announcedOnce(resourcesChanged, "a resources/list_changed notification")
+	resources, err := cs.ListResources(ctx, nil)
+	if err != nil || len(resources.Resources) != 2 {
+		t.Errorf("resources after the change = %+v, %v, want the added one listed", resources, err)
+	}
+	doc, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: testutil.AddedURI})
+	if err != nil || doc.Contents[0].Text != "added resource" {
+		t.Errorf("added resource = %+v, %v", doc, err)
+	}
+}

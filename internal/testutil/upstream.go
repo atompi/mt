@@ -44,13 +44,15 @@ const (
 	SilentServerName = "silent-upstream"
 	ResourceURI      = "test://doc"
 	DocBody          = "doc body"
+	// AddedURI is the resource the add_resource tool registers.
+	AddedURI = "test://added"
 
 	FailCode int64 = 4242
 
 	stderrLine = "upstream stderr line"
 )
 
-var ToolNames = []string{"add_tool", "crash", "echo", "elicit_forever", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "shed", "slow", "touch"}
+var ToolNames = []string{"add_prompt", "add_resource", "add_tool", "crash", "echo", "elicit_forever", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "shed", "slow", "touch"}
 
 // Command describes the current test binary re-executed as the upstream
 // helper, in the same shape as config.Bridge.
@@ -198,6 +200,20 @@ func newServer(behavior string) *mcp.Server {
 		server.AddTool(&mcp.Tool{Name: "added_tool", InputSchema: json.RawMessage(`{"type":"object"}`)},
 			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return textResult("added tool ran"), nil
+			})
+		return textResult("added"), nil
+	})
+	add("add_prompt", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		server.AddPrompt(&mcp.Prompt{Name: "added_prompt"},
+			func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: "added prompt"}}}}, nil
+			})
+		return textResult("added"), nil
+	})
+	add("add_resource", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		server.AddResource(&mcp.Resource{URI: AddedURI, Name: "added", MIMEType: "text/plain"},
+			func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: "added resource"}}}, nil
 			})
 		return textResult("added"), nil
 	})
