@@ -141,6 +141,7 @@ mcps:
 - `StreamableHTTPOptions`：
   - `Stateless` 取自配置的 `stateless`。
   - 有状态模式设 `SessionTimeout` 为 1 小时（见 5.7）。
+  - 无状态模式设 `PropagateRequestCancellation` 为 `true`。规范要求服务端把客户端断开响应流当作取消该请求，而 SDK 这一项默认是关的。
   - 其余保持默认：响应默认 SSE、SSE 保活默认、请求体上限默认 4 MiB、SDK 自带的 localhost Host 头校验保留。
 - `http.Server` 设置合理的 `ReadHeaderTimeout`。
 
@@ -242,6 +243,8 @@ mcps:
 - `server/discover` 只在上游腿是新协议时转发，否则交给 SDK 默认处理器。无状态桥上上游已连接，总是转发；有状态桥上带 `Mcp-Method` 头的 `server/discover` 已在 5.3 被拒绝，这里只剩没带头的情形。
 - `tools/call` 到达中间件时的参数类型是 `CallToolParamsRaw`，要转成 `CallToolParams` 再调用上游。`arguments` 原样传递，`inputResponses` 和 `requestState` 也原样带上，这是 MRTR 重试能到达上游的关键。
 
+**多轮请求（旧协议客户端）**：SDK 自带的 MRTR 中间件在这里帮不上忙。它是 `NewServer` 时装上的，位于代理后来添加的中间件内侧，而转发在代理的中间件里完成，不会经过它。所以对旧协议会话，代理自己完成这个循环：上游返回“需要输入”的结果时，按 `inputRequests` 逐个调用 `ServerSession.Elicit`、`CreateMessage` 或 `ListRoots`，把答复放进 `inputResponses`、把 `requestState` 原样带回，重新转发。最多重试 10 次，与 SDK 的上限一致。做法参照 SDK 的 `serverMultiRoundTripMiddleware`（`mcp/mrtr.go:138-220`）。新协议客户端不需要这一步，结果原样返回，由客户端自己重试。
+
 **透传规则**：
 
 - 参数里的 `_meta` 原样转发，只删掉 `io.modelcontextprotocol/protocolVersion` 这一个键，由 SDK 客户端注入上游腿实际协商的版本。
@@ -313,7 +316,7 @@ mcps:
 | 桥的模式 | 接纳的 HTTP 客户端 | stdio 上游 | 结果 |
 | --- | --- | --- | --- |
 | `stateless: false` | 只接旧协议客户端 | 旧协议 | 可用，包括上游发起的提问、采样、根目录请求。 |
-| `stateless: false` | 只接旧协议客户端 | 新协议或双代 | 可用。上游返回“需要输入”的结果时，SDK 服务端的 MRTR 中间件会替旧客户端把它转成 `elicitation/create` 等请求，拿到答复后带着 `inputResponses` 重新调用代理的中间件。这是读 SDK 源码（`mcp/mrtr.go:138-220`）得出的结论，必须用测试验证。 |
+| `stateless: false` | 只接旧协议客户端 | 新协议或双代 | 可用。上游返回“需要输入”的结果时，代理替旧客户端把它转成 `elicitation/create` 等请求，拿到答复后带着 `inputResponses` 重新转发（见 5.5）。 |
 | `stateless: true` | 只接新协议客户端 | 新协议或双代 | 可用。 |
 | `stateless: true` | 只接新协议客户端 | 旧协议 | 工具、提示、资源可用。上游要发起采样、提问或读根目录时会失败：上游发来的是 JSON-RPC 请求，而 SDK 的无状态服务端禁止向客户端发请求，也没有把它转成 MRTR 的途径。 |
 
@@ -323,7 +326,7 @@ mcps:
 
 - `slog` 文本格式，输出到 stderr。
 - Info 级别：桥启动（名称、监听地址、模式）；上游进程启动和退出（名称、pid、退出状态）；鉴权失败。
-- Debug 级别（`--debug` 开启）：每个下游请求的方法和名称，用 SDK 的 `OnRequestSummary` 回调，它给出的是已脱敏的摘要。
+- Debug 级别（`--debug` 开启）：每个下游请求的方法和名称，在转发中间件里记录。不用 SDK 的 `OnRequestSummary` 回调，因为它只给方法和请求 ID，没有工具名。
 - 永远不记录：token、工具参数、请求体。
 - 配置文件对其它用户可读时输出一条 warn，不阻止启动。
 - 收到 SIGINT 或 SIGTERM：停止接受新连接（带超时的 `Shutdown`），关闭所有下游会话和上游进程，然后退出。
@@ -439,6 +442,12 @@ mcps:
 14. 上游连接绑定在桥的 ctx 上，不跟随触发它的 HTTP 请求（见 5.4）。没有采用“桥启动时先探测一次”的做法。
 15. 有状态桥对 `server/discover` 返回纯文本 400；代理 Server 的占位能力改为空值（见 5.3、5.5）。
 16. 哨兵改为“加上再立刻移除”，特性集平时保持为空（见 5.6）。
+
+写实施计划时修正的三处，前两处对外行为不变：
+
+17. 旧协议客户端的多轮请求由代理自己处理，而不是依靠 SDK 的中间件（见 5.5）。SDK 的中间件装在代理的中间件内侧，转发不会经过它。
+18. 请求级的 Debug 日志改在转发中间件里记录（见 5.9）。
+19. 无状态模式开启 `PropagateRequestCancellation`（见 5.3）。这一处改变了行为：不开的话，无状态桥上客户端取消请求不会传到上游。
 
 ## 附：SDK v1.9.1 里的依据
 
