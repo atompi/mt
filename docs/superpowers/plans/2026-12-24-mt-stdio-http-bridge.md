@@ -1023,11 +1023,13 @@ func TestStateful_ForwardsPromptsResourcesAndCompletion(t *testing.T) {
 	defer cs.Close()
 
 	prompts, err := cs.ListPrompts(ctx, nil)
-	if err != nil || len(prompts.Prompts) != 1 || prompts.Prompts[0].Name != "greet" {
+	// The description lives on the prompt itself; the SDK's getPrompt result
+	// carries only what the upstream handler returned.
+	if err != nil || len(prompts.Prompts) != 1 || prompts.Prompts[0].Name != "greet" || prompts.Prompts[0].Description != "greeting prompt" {
 		t.Fatalf("prompts = %+v, %v", prompts, err)
 	}
 	p, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "greet", Arguments: map[string]string{"name": "mt"}})
-	if err != nil || p.Description != "greeting prompt" || p.Messages[0].Content.(*mcp.TextContent).Text != "Hello mt" {
+	if err != nil || p.Messages[0].Content.(*mcp.TextContent).Text != "Hello mt" {
 		t.Errorf("prompt = %+v, %v", p, err)
 	}
 	resources, err := cs.ListResources(ctx, nil)
