@@ -39,6 +39,7 @@ func (m *eraMemo) pinned() bool { return m.legacy.Load() }
 // upstream is one live connection to a stdio upstream process.
 type upstream struct {
 	session  *mcp.ClientSession
+	inbound  *inbound
 	prefixer *linePrefixer
 	pid      int
 	done     chan struct{}
@@ -78,6 +79,13 @@ func (u *upstream) Err() error {
 // waiting, then SIGTERM and SIGKILL. It is safe to call more than once.
 func (u *upstream) Close() error {
 	return u.session.Close()
+}
+
+// settle waits until the SDK has handled every request and notification it
+// read off the upstream before now, so that the notifications the upstream
+// sent before a response have been relayed by the time that response goes on.
+func (u *upstream) settle() {
+	u.inbound.settle()
 }
 
 // connectUpstream starts cfg's command and handshakes with it as an MCP
@@ -146,8 +154,10 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 	prefixer := newLinePrefixer(cfg.Name, stderr)
 	cmd.Stderr = prefixer
 
+	in := newInbound()
 	client := mcp.NewClient(impl, clientOpts)
-	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{})}
+	client.AddReceivingMiddleware(in.middleware)
+	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{}), inbound: in}
 
 	type connectResult struct {
 		cs  *mcp.ClientSession
@@ -180,23 +190,27 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 	}
 	// cmd.Process was written by Start on the connect goroutine, which
 	// returned before res arrived on ch.
-	u := &upstream{session: res.cs, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{})}
+	u := &upstream{session: res.cs, inbound: in, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{})}
 	go u.await()
 	return u, nil
 }
 
 // startedTransport records when the command has been started, so the connect
 // timeout path can kill the process only after Start wrote cmd.Process on the
-// connect goroutine.
+// connect goroutine, and hands the connection it started to countingConn.
 type startedTransport struct {
 	inner   *mcp.CommandTransport
 	started chan struct{}
+	inbound *inbound
 }
 
 func (t *startedTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	conn, err := t.inner.Connect(ctx)
 	close(t.started)
-	return conn, err
+	if err != nil {
+		return conn, err
+	}
+	return &countingConn{Connection: conn, inbound: t.inbound}, nil
 }
 
 // await records how the connection ended, drains any trailing partial stderr

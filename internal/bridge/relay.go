@@ -30,11 +30,19 @@ const (
 	// progressTokenKey is the _meta key that carries a progress token; the
 	// SDK keeps its constant unexported.
 	progressTokenKey = "progressToken"
+
+	// retiredTokenLimit bounds how many retired progress tokens a link keeps
+	// for notifications the SDK routes only after their call returned; the
+	// SDK's handler goroutine lags the read loop that retires a response by
+	// microseconds, not by hundreds of calls.
+	retiredTokenLimit = 256
 )
 
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the
-// request runs under.
+// request runs under. A retired entry keeps everything but ctx, so that a
+// notification the SDK routes only after the call returned is still mapped
+// back to the client's own token.
 type tokenEntry struct {
 	orig any
 	down *mcp.ServerSession
@@ -53,8 +61,10 @@ type link struct {
 	pid  int
 
 	// tokens maps the proxy progress tokens in flight to their downstream
-	// side, and tokenSeq mints them; both guarded by mu.
+	// side, retired lists the released ones whose entry lingers, oldest
+	// first, and tokenSeq mints them; all guarded by mu.
 	tokens   map[string]tokenEntry
+	retired  []string
 	tokenSeq int
 
 	// initMu serializes initialize handling, so a client that sends it twice
@@ -79,9 +89,15 @@ func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
 		}
 		instructions = identity.Instructions
 	}
-	srv := mcp.NewServer(impl, &mcp.ServerOptions{Instructions: instructions, Capabilities: caps, Logger: b.logger})
-	l := &link{b: b, server: srv, done: make(chan struct{})}
-	srv.AddReceivingMiddleware(l.middleware)
+	l := &link{b: b, done: make(chan struct{})}
+	l.server = mcp.NewServer(impl, &mcp.ServerOptions{
+		Instructions:       instructions,
+		Capabilities:       caps,
+		Logger:             b.logger,
+		SubscribeHandler:   l.subscribe,
+		UnsubscribeHandler: l.unsubscribe,
+	})
+	l.server.AddReceivingMiddleware(l.middleware)
 	return l
 }
 
@@ -223,7 +239,7 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 	if !ok || params == nil {
 		return next(ctx, methodInitialize, req)
 	}
-	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), upstreamClientOptionsFor(params), l.b.memo, l.b.opts.ConnectTimeout, l.b.opts.Stderr)
+	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.b.memo, l.b.opts.ConnectTimeout, l.b.opts.Stderr)
 	if err != nil {
 		l.b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", l.b.cfg.Name, "error", err)
 		return nil, err
@@ -288,16 +304,13 @@ func (l *link) forwardSetLoggingLevel(ctx context.Context, next mcp.MethodHandle
 func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	u := l.upstream()
 	if u == nil {
-		return nil, &jsonrpc.Error{
-			Code:    jsonrpc.CodeInvalidRequest,
-			Message: fmt.Sprintf("no upstream for this session: initialize must succeed before %s", method),
-		}
+		return nil, errNoUpstream(method)
 	}
 	ss, _ := req.GetSession().(*mcp.ServerSession)
 	switch p := req.GetParams().(type) {
 	case *mcp.CallToolParamsRaw:
 		q := callToolParams(p)
-		release := l.swapProgressToken(ss, ctx, q)
+		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
 		return u.session.CallTool(ctx, q)
 	case *mcp.ListToolsParams:
@@ -306,7 +319,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		return u.session.ListPrompts(ctx, listPromptsParams(p))
 	case *mcp.GetPromptParams:
 		q := getPromptParams(p)
-		release := l.swapProgressToken(ss, ctx, q)
+		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
 		return u.session.GetPrompt(ctx, q)
 	case *mcp.ListResourcesParams:
@@ -315,13 +328,22 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		return u.session.ListResourceTemplates(ctx, listResourceTemplatesParams(p))
 	case *mcp.ReadResourceParams:
 		q := readResourceParams(p)
-		release := l.swapProgressToken(ss, ctx, q)
+		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
 		return u.session.ReadResource(ctx, q)
 	case *mcp.CompleteParams:
 		return u.session.Complete(ctx, completeParams(p))
 	}
 	return next(ctx, method, req)
+}
+
+// errNoUpstream is the answer to a request that needs the upstream before
+// initialize has connected one.
+func errNoUpstream(method string) error {
+	return &jsonrpc.Error{
+		Code:    jsonrpc.CodeInvalidRequest,
+		Message: fmt.Sprintf("no upstream for this session: initialize must succeed before %s", method),
+	}
 }
 
 func (l *link) logRequest(ss *mcp.ServerSession, method string, params mcp.Params) {
@@ -360,21 +382,26 @@ type tokened interface {
 
 // swapProgressToken replaces a downstream progress token on q with one the
 // proxy minted, registering the downstream side so notifications can be
-// mapped back. The returned release forgets the entry and must run once the
-// upstream call returned; when q carries no token it does nothing.
-func (l *link) swapProgressToken(ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
+// mapped back. The returned release must run once the upstream call returned
+// and before its result goes downstream: it waits for the notifications the
+// upstream sent before its response, so they still reach the request's
+// stream, then retires the entry. When q carries no token it does nothing.
+func (l *link) swapProgressToken(u *upstream, ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
 	orig := q.GetProgressToken()
 	if orig == nil {
 		return func() {}
 	}
 	token, release := l.registerToken(ss, ctx, orig)
 	q.SetProgressToken(token)
-	return release
+	return func() {
+		u.settle()
+		release()
+	}
 }
 
 // registerToken mints a proxy progress token for the downstream token orig,
 // recording the session and context to restore for it. The returned release
-// forgets the entry.
+// retires the entry.
 func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig any) (string, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -384,17 +411,30 @@ func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig an
 		l.tokens = make(map[string]tokenEntry)
 	}
 	l.tokens[token] = tokenEntry{orig: orig, down: ss, ctx: ctx}
-	return token, func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		delete(l.tokens, token)
+	return token, func() { l.retireToken(token) }
+}
+
+// retireToken drops the request context of token's entry but keeps the entry
+// for the notifications the SDK may route for it only now, keeping no more
+// than retiredTokenLimit such entries.
+func (l *link) retireToken(token string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := l.tokens[token]
+	entry.ctx = nil
+	l.tokens[token] = entry
+	l.retired = append(l.retired, token)
+	if len(l.retired) > retiredTokenLimit {
+		delete(l.tokens, l.retired[0])
+		l.retired = l.retired[1:]
 	}
 }
 
 // restoreToken maps a progress token carried by p back to the downstream
 // request that minted it, writing the original token back wherever p carried
-// the proxy's, and returning that request's session and context. Task 8's
-// notification side calls it; nothing in this task does.
+// the proxy's, and returning that request's session and context. A retired
+// token is written back too but reports false: its request's stream is gone,
+// and such a notification goes to the session's standalone stream instead.
 func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, bool) {
 	if paramsIsNil(p) {
 		return nil, nil, false
@@ -425,6 +465,9 @@ func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, 
 	if inMeta {
 		p.GetMeta()[progressTokenKey] = entry.orig
 	}
+	if entry.ctx == nil {
+		return nil, nil, false
+	}
 	return entry.down, entry.ctx, true
 }
 
@@ -438,10 +481,11 @@ func clientIdentity(p *mcp.InitializeParams) *mcp.Implementation {
 }
 
 // upstreamClientOptionsFor maps the downstream client's declared
-// capabilities onto the upstream client's. A handler is set only when the
-// downstream declared the matching capability, because the SDK advertises
-// every capability that has a handler.
-func upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOptions {
+// capabilities onto the upstream client's. An elicitation or sampling handler
+// is set only when the downstream declared the matching capability, because
+// the SDK advertises every capability that has a handler; the notification
+// handlers advertise nothing and are always set.
+func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOptions {
 	caps := &mcp.ClientCapabilities{}
 	if c := p.Capabilities; c != nil {
 		caps.Experimental = c.Experimental
@@ -457,6 +501,7 @@ func upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOptions {
 	if caps.Sampling != nil {
 		opts.CreateMessageHandler = refuseSampling
 	}
+	l.relayNotifications(opts)
 	return opts
 }
 
@@ -530,6 +575,8 @@ func listResourceTemplatesParams(p *mcp.ListResourceTemplatesParams) *mcp.ListRe
 }
 func readResourceParams(p *mcp.ReadResourceParams) *mcp.ReadResourceParams { return forwardedParams(p) }
 func completeParams(p *mcp.CompleteParams) *mcp.CompleteParams             { return forwardedParams(p) }
+func subscribeParams(p *mcp.SubscribeParams) *mcp.SubscribeParams          { return forwardedParams(p) }
+func unsubscribeParams(p *mcp.UnsubscribeParams) *mcp.UnsubscribeParams    { return forwardedParams(p) }
 
 // callToolParams converts the raw server-side params into the typed params
 // the client sends. Absent or null arguments stay nil, which the SDK sends

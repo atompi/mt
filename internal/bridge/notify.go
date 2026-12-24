@@ -1,0 +1,254 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	methodSubscribe   = "resources/subscribe"
+	methodUnsubscribe = "resources/unsubscribe"
+
+	notifyProgress        = "notifications/progress"
+	notifyLog             = "notifications/message"
+	notifyResourceUpdated = "notifications/resources/updated"
+	notificationCancelled = "notifications/cancelled"
+
+	listTools     = "tools"
+	listPrompts   = "prompts"
+	listResources = "resources"
+
+	// sentinelName and sentinelURI identify the features notifyListChanged
+	// adds and removes; no upstream is likely to use either.
+	sentinelName = "mt-sentinel"
+	sentinelURI  = "mt://sentinel"
+
+	// settleTimeout bounds how long a call that minted a progress token waits
+	// for the notifications the upstream sent before its response; past it the
+	// response goes on, and a notification still queued takes the session's
+	// standalone stream instead of the request's.
+	settleTimeout = time.Second
+)
+
+var errSentinel = errors.New("mt's sentinel feature is never served")
+
+// relayNotifications sets on opts the handlers that carry the upstream's
+// notifications to this link's downstream session. They advertise no
+// capability, and every upstream can emit notifications, so they are set on
+// every upstream client.
+func (l *link) relayNotifications(opts *mcp.ClientOptions) {
+	opts.ProgressNotificationHandler = l.upstreamProgress
+	opts.LoggingMessageHandler = l.upstreamLog
+	opts.ToolListChangedHandler = func(ctx context.Context, _ *mcp.ToolListChangedRequest) {
+		l.listChanged(ctx, listTools)
+	}
+	opts.PromptListChangedHandler = func(ctx context.Context, _ *mcp.PromptListChangedRequest) {
+		l.listChanged(ctx, listPrompts)
+	}
+	opts.ResourceListChangedHandler = func(ctx context.Context, _ *mcp.ResourceListChangedRequest) {
+		l.listChanged(ctx, listResources)
+	}
+	opts.ResourceUpdatedHandler = func(ctx context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+		l.undelivered(notifyResourceUpdated, l.server.ResourceUpdated(ctx, req.Params))
+	}
+}
+
+// route picks the downstream side for a notification of kind that the
+// upstream sent under ctx: the request whose progress token it quotes, or
+// else, with ctx itself, the link's session, which the SDK takes to mean the
+// session's standalone stream. A retired token takes the latter path with
+// the client's token already written back. ok is false when there is no
+// session to deliver to.
+func (l *link) route(ctx context.Context, kind string, p mcp.Params) (down *mcp.ServerSession, to context.Context, ok bool) {
+	if down, to, ok := l.restoreToken(p); ok {
+		return down, to, true
+	}
+	l.mu.Lock()
+	down = l.down
+	l.mu.Unlock()
+	if down == nil {
+		l.b.logger.Debug("dropping notification without a session", "component", "bridge", "bridge", l.b.cfg.Name, "notification", kind)
+		return nil, nil, false
+	}
+	return down, ctx, true
+}
+
+func (l *link) upstreamProgress(ctx context.Context, req *mcp.ProgressNotificationClientRequest) {
+	if down, to, ok := l.route(ctx, notifyProgress, req.Params); ok {
+		l.undelivered(notifyProgress, down.NotifyProgress(to, req.Params))
+	}
+}
+
+func (l *link) upstreamLog(ctx context.Context, req *mcp.LoggingMessageRequest) {
+	if down, to, ok := l.route(ctx, notifyLog, req.Params); ok {
+		l.undelivered(notifyLog, down.Log(to, req.Params))
+	}
+}
+
+// undelivered logs at Debug a notification the downstream stream could not
+// take; the session itself stays intact.
+func (l *link) undelivered(kind string, err error) {
+	if err != nil {
+		l.b.logger.Debug("notification not delivered", "component", "bridge", "bridge", l.b.cfg.Name, "notification", kind, "error", err)
+	}
+}
+
+func (l *link) listChanged(ctx context.Context, kind string) {
+	if err := l.notifyListChanged(ctx, kind); err != nil {
+		l.b.logger.Debug("list change not announced", "component", "bridge", "bridge", l.b.cfg.Name, "list", kind, "error", err)
+	}
+}
+
+// notifyListChanged makes the SDK announce a change to the list of kind,
+// one of "tools", "prompts" or "resources", to the proxy server's legacy
+// sessions on their standalone streams. The SDK announces only changes to
+// its own features, so a sentinel feature goes in and comes straight out
+// again, and the SDK coalesces both into one notification after its
+// debounce. List requests are answered by forwarding, so the sentinel never
+// reaches a client.
+func (l *link) notifyListChanged(ctx context.Context, kind string) error {
+	switch kind {
+	case listTools:
+		l.server.AddTool(&mcp.Tool{Name: sentinelName, InputSchema: json.RawMessage(`{"type":"object"}`)}, refuseSentinelTool)
+		l.server.RemoveTools(sentinelName)
+	case listPrompts:
+		l.server.AddPrompt(&mcp.Prompt{Name: sentinelName}, refuseSentinelPrompt)
+		l.server.RemovePrompts(sentinelName)
+	case listResources:
+		l.server.AddResource(&mcp.Resource{URI: sentinelURI, Name: sentinelName}, refuseSentinelResource)
+		l.server.RemoveResources(sentinelURI)
+	default:
+		return fmt.Errorf("unknown feature list %q", kind)
+	}
+	return nil
+}
+
+func refuseSentinelTool(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return nil, errSentinel
+}
+
+func refuseSentinelPrompt(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	return nil, errSentinel
+}
+
+func refuseSentinelResource(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	return nil, errSentinel
+}
+
+// subscribe relays resources/subscribe to the upstream. The upstream call
+// runs under the bridge's lifetime context, never the request's: in stateful
+// mode the upstream lives exactly as long as the link, and on a modern
+// upstream leg Subscribe keeps a listener alive under whatever context it is
+// given. The SDK records the downstream subscription only once this returns
+// nil.
+func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
+	u := l.upstream()
+	if u == nil {
+		return errNoUpstream(methodSubscribe)
+	}
+	return u.session.Subscribe(l.b.ctx, subscribeParams(req.Params))
+}
+
+func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
+	u := l.upstream()
+	if u == nil {
+		return errNoUpstream(methodUnsubscribe)
+	}
+	return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
+}
+
+// inbound tracks how far the SDK has got with the requests and notifications
+// arriving on an upstream connection: read counts what its read loop has
+// taken off the connection, handled what its handler goroutine has finished
+// with. The two run apart, because the read loop retires a response inline
+// while queueing the notifications before it for the handler goroutine.
+// notifications/cancelled is in neither count: the SDK's preempter deals
+// with it before the queue and drops it there when it is malformed.
+type inbound struct {
+	mu      sync.Mutex
+	read    int
+	handled int
+	// stepped is closed and replaced whenever handled advances; guarded by mu.
+	stepped chan struct{}
+}
+
+func newInbound() *inbound {
+	return &inbound{stepped: make(chan struct{})}
+}
+
+// readOne records a request or notification taken off the connection.
+func (in *inbound) readOne() {
+	in.mu.Lock()
+	in.read++
+	in.mu.Unlock()
+}
+
+// middleware is a receiving middleware for the upstream client that counts
+// each message once the SDK has handled it.
+func (in *inbound) middleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if method != notificationCancelled {
+			in.mu.Lock()
+			in.handled++
+			close(in.stepped)
+			in.stepped = make(chan struct{})
+			in.mu.Unlock()
+		}
+		return res, err
+	}
+}
+
+// settle waits until every message read off the connection before now has
+// been handled, giving up after settleTimeout.
+func (in *inbound) settle() {
+	in.mu.Lock()
+	target := in.read
+	in.mu.Unlock()
+	timer := time.NewTimer(settleTimeout)
+	defer timer.Stop()
+	for {
+		in.mu.Lock()
+		caughtUp, stepped := in.handled >= target, in.stepped
+		in.mu.Unlock()
+		if caughtUp {
+			return
+		}
+		select {
+		case <-stepped:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// countingConn hands inbound every request and notification the SDK's read
+// loop takes off an upstream connection. The SDK looks up optional interfaces
+// on a connection by type assertion, which cannot be forwarded from outside
+// it; of the ones the stdio connection implements, SessionID comes through
+// the embedded Connection and DropResponse forwards by shape.
+type countingConn struct {
+	mcp.Connection
+	inbound *inbound
+}
+
+func (c *countingConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if req, ok := msg.(*jsonrpc.Request); ok && err == nil && req.Method != notificationCancelled {
+		c.inbound.readOne()
+	}
+	return msg, err
+}
+
+func (c *countingConn) DropResponse(id jsonrpc.ID) {
+	if d, ok := c.Connection.(interface{ DropResponse(jsonrpc.ID) }); ok {
+		d.DropResponse(id)
+	}
+}

@@ -1,0 +1,194 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/atompi/mt/internal/config"
+	"github.com/atompi/mt/internal/testutil"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type progressUpdate struct {
+	token    any
+	progress float64
+}
+
+// collectProgress returns client options that send progress updates to a channel.
+func collectProgress() (*mcp.ClientOptions, <-chan progressUpdate) {
+	ch := make(chan progressUpdate, 16)
+	return &mcp.ClientOptions{ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+		ch <- progressUpdate{req.Params.ProgressToken, req.Params.Progress}
+	}}, ch
+}
+
+func recv[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+func TestStateful_ForwardsProgressNotifications(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	copts, updates := collectProgress()
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx := context.Background()
+	for _, tt := range []struct {
+		token any
+		want  string
+	}{{"tok-1", "tok-1"}, {7, "7"}} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": tt.token}})
+		if err != nil || testutil.Text(t, res) != "done" {
+			t.Fatalf("progress with token %v = %+v, %v", tt.token, res, err)
+		}
+		for _, want := range []float64{1, 2} {
+			got := recv(t, updates, "a progress notification")
+			if fmt.Sprint(got.token) != tt.want || got.progress != want {
+				t.Errorf("notification = %+v, want token %s progress %v", got, tt.want, want)
+			}
+		}
+	}
+}
+
+func TestStateful_ForwardsLogMessages(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	logged := make(chan string, 4)
+	copts := &mcp.ClientOptions{LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
+		logged <- fmt.Sprint(req.Params.Data)
+	}}
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	// A Go SDK server sends no log message until the client sets a level, so
+	// the test client must ask for them the way any client would.
+	if err := cs.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.Call(t, context.Background(), cs, "log", nil); got != "logged" {
+		t.Fatalf("log = %q", got)
+	}
+	if got := recv(t, logged, "a log message"); got != "log line" {
+		t.Errorf("log message = %q", got)
+	}
+}
+
+func TestStateful_ForwardsListChanged(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	changed := make(chan struct{}, 4)
+	copts := &mcp.ClientOptions{ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { changed <- struct{}{} }}
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx := context.Background()
+	if hasTool(t, ctx, cs, "added_tool") {
+		t.Fatal("added_tool is visible before it was added")
+	}
+	if got := testutil.Call(t, ctx, cs, "add_tool", nil); got != "added" {
+		t.Fatalf("add_tool = %q", got)
+	}
+	recv(t, changed, "a tools/list_changed notification")
+	if !hasTool(t, ctx, cs, "added_tool") {
+		t.Error("added_tool is not visible after the change notification")
+	}
+}
+
+func TestStateful_ForwardsResourceUpdates(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	updated := make(chan string, 4)
+	copts := &mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+		updated <- req.Params.URI
+	}}
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx := context.Background()
+	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: testutil.ResourceURI}); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Call(t, ctx, cs, "touch", nil)
+	if got := recv(t, updated, "a resources/updated notification"); got != testutil.ResourceURI {
+		t.Errorf("updated URI = %q", got)
+	}
+}
+
+func TestStateful_UntokenedNotificationsStillReachTheClient(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	copts, updates := collectProgress()
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	if got := testutil.Call(t, context.Background(), cs, "progress", nil); got != "done" {
+		t.Fatalf("progress = %q", got)
+	}
+	for range 2 {
+		recv(t, updates, "an untokened progress notification")
+	}
+}
+
+func TestRestoreTokenWritesBackARetiredToken(t *testing.T) {
+	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	l := newLink(b, nil)
+	first, release := l.registerToken(nil, context.Background(), "down")
+	release()
+	// A notification the SDK routes once its call's entry is retired, because
+	// settle gave up or the upstream sent it after its response: the client's
+	// token must still be written back, and it goes to the session rather than
+	// the request.
+	pn := &mcp.ProgressNotificationParams{ProgressToken: first}
+	pn.SetMeta(map[string]any{progressTokenKey: first})
+	if _, _, ok := l.restoreToken(pn); ok {
+		t.Error("a retired token still routes to its request")
+	}
+	if pn.ProgressToken != "down" || pn.GetMeta()[progressTokenKey] != "down" {
+		t.Errorf("a retired token was not written back: field %v, meta %v", pn.ProgressToken, pn.GetMeta()[progressTokenKey])
+	}
+
+	// Only the most recent retiredTokenLimit tokens linger.
+	var recent string
+	for i := range retiredTokenLimit {
+		recent, release = l.registerToken(nil, context.Background(), i)
+		release()
+	}
+	pn = &mcp.ProgressNotificationParams{ProgressToken: first}
+	if _, _, ok := l.restoreToken(pn); ok || pn.ProgressToken == "down" {
+		t.Error("a token retired retiredTokenLimit calls ago still lingers")
+	}
+	pn = &mcp.ProgressNotificationParams{ProgressToken: recent}
+	if _, _, ok := l.restoreToken(pn); ok || pn.ProgressToken != any(retiredTokenLimit-1) {
+		t.Errorf("the most recently retired token = %v, %v", pn.ProgressToken, ok)
+	}
+}
+
+func TestNotifyListChangedBuildsASentinelForEveryKind(t *testing.T) {
+	l := newLink(&Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, nil)
+	for _, kind := range []string{listTools, listPrompts, listResources} {
+		if err := l.notifyListChanged(context.Background(), kind); err != nil {
+			t.Errorf("notifyListChanged(%q): %v", kind, err)
+		}
+	}
+	if err := l.notifyListChanged(context.Background(), "widgets"); err == nil {
+		t.Error("notifyListChanged accepted an unknown kind")
+	}
+}
