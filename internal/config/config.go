@@ -1,0 +1,124 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"unicode"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type Bridge struct {
+	Name      string              `yaml:"name"`
+	Listen    string              `yaml:"listen"`
+	Token     string              `yaml:"token"`
+	Stateless bool                `yaml:"stateless"`
+	Cmd       string              `yaml:"cmd"`
+	Args      []string            `yaml:"args"`
+	Env       []map[string]string `yaml:"env"`
+}
+
+type Root struct {
+	MCPs []Bridge `yaml:"mcps"`
+}
+
+func Load(path string) (Root, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Root{}, err
+	}
+	defer f.Close()
+	var root Root
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if err := dec.Decode(&root); err != nil {
+		return Root{}, err
+	}
+	if err := root.Validate(); err != nil {
+		return Root{}, err
+	}
+	return root, nil
+}
+
+func (r Root) Validate() error {
+	if len(r.MCPs) == 0 {
+		return errors.New("mcps must list at least one bridge")
+	}
+	names := make(map[string]bool, len(r.MCPs))
+	listens := make(map[string]bool, len(r.MCPs))
+	for i, b := range r.MCPs {
+		loc := b.loc(i)
+		if b.Name == "" {
+			return fmt.Errorf("%s: name must not be empty", loc)
+		}
+		if !validListen(b.Listen) {
+			return fmt.Errorf("%s: listen must be host:port with a port from 1 to 65535", loc)
+		}
+		if b.Token == "" {
+			return fmt.Errorf("%s: token must not be empty", loc)
+		}
+		if !validToken(b.Token) {
+			return fmt.Errorf("%s: token must not contain whitespace or control characters", loc)
+		}
+		if b.Cmd == "" {
+			return fmt.Errorf("%s: cmd must not be empty", loc)
+		}
+		if names[b.Name] {
+			return fmt.Errorf("%s: duplicate name %q", loc, b.Name)
+		}
+		names[b.Name] = true
+		if listens[b.Listen] {
+			return fmt.Errorf("%s: duplicate listen %q", loc, b.Listen)
+		}
+		listens[b.Listen] = true
+		for _, entry := range b.Env {
+			if len(entry) != 1 {
+				return fmt.Errorf("%s: env entry must have exactly one key", loc)
+			}
+			for key := range entry {
+				if key == "" {
+					return fmt.Errorf("%s: env key must not be empty", loc)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (b Bridge) loc(i int) string {
+	if b.Name == "" {
+		return fmt.Sprintf("mcps[%d]", i)
+	}
+	return fmt.Sprintf("mcps[%d] (%s)", i, b.Name)
+}
+
+func (b Bridge) EnvList() []string {
+	list := make([]string, 0, len(b.Env))
+	for _, entry := range b.Env {
+		for key, value := range entry {
+			list = append(list, key+"="+value)
+		}
+	}
+	return list
+}
+
+func validListen(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validToken(token string) bool {
+	for _, r := range token {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
