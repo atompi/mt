@@ -542,7 +542,7 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 
 **发现并修复的缺陷。** 无状态桥上，严格的新协议客户端（Inspector）连得上但 `tools/list` 失败：`Invalid result for tools/list … ["cacheScope"] … expected one of "public"|"private"`。mt 返回的结果里是 `"cacheScope": ""`。原因是 SDK 给 `server/discover`、四个列表和 `resources/read` 的结果类型都带了缓存字段，`cacheScope` 在线上必填、缺省为 `public`，但补缺省值的 `normalize` 只在 SDK 自己的处理器里被调用；mt 的转发中间件直接返回上游的结果，绕过了这一步。第一次联调没有暴露它，因为那时的上游走新协议腿，结果里本来就带着这个字段。已修复：转发结果在返回前补缺省值，上游给了就保留；新增测试对着手写的、不带缓存字段的上游（夹具的 `Silent` 行为，为此补齐了应答）检查五种结果的线上取值。
 
-**没有验证到的。** 这个密钥在 MiniMax 侧返回 `1008-insufficient balance`，直连 stdio 也是同样的结果，所以两个工具的实际功能没有验证到，只验证到经 mt 和直连的结果一致。
+**工具的真实功能。** 联调的大部分时间里，这个密钥在 MiniMax 侧返回 `1008-insufficient balance`，直连 stdio 也是同样的结果，那一段只验证到经 mt 和直连的结果一致。最后用提交后的代码复核时，`web_search` 在两种模式下都返回了真实的搜索结果：无状态桥（Inspector 的新协议模式）两次、有状态桥（Inspector 的默认模式）一次，每次 10 条。`understand_image` 没有调用。
 
 ## 附：SDK v1.9.1 里的依据
 
