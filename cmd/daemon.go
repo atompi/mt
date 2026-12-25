@@ -3,11 +3,14 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // daemonChildEnv marks the process mt -d starts as the daemon itself: it
@@ -16,13 +19,19 @@ const daemonChildEnv = "MT_DAEMON_CHILD"
 
 var errDaemonUnsupported = errors.New("daemon mode is only supported on Linux and macOS")
 
+// stopWait is how long stopDaemon gives a daemon to go down after its
+// SIGTERM. It is a variable so a test can shorten it.
+var stopWait = 25 * time.Second
+
 // daemonStatus reports on the daemon pidFile names: whether it is running and
-// its pid. No pid file is a daemon that was never started, (false, 0, nil); a
-// pid file that cannot be read or names no process id is an error, not a
-// stale file, since nothing can tell what it was meant to hold.
+// its pid. No pid file is a daemon that was never started, (false, 0, nil);
+// so is a path that cannot hold one, ENOTDIR, since no daemon could ever have
+// put a file there. A pid file that cannot be read or names no process id is
+// an error, not a stale file, since nothing can tell what it was meant to
+// hold.
 func daemonStatus(pidFile string) (running bool, pid int, err error) {
 	data, err := os.ReadFile(pidFile)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return false, 0, nil
 	}
 	if err != nil {
@@ -69,6 +78,39 @@ func releasePidFile(pidFile string, pid int) {
 		return
 	}
 	_ = os.Remove(pidFile)
+}
+
+// stopDaemon stops the daemon pidFile names: a SIGTERM, then a probe every
+// 100ms until the process is gone or stopWait is up. It never sends SIGKILL,
+// which would leave the daemon's own children, its upstream processes,
+// behind.
+func stopDaemon(pidFile string, stdout, stderr io.Writer) int {
+	running, pid, err := daemonStatus(pidFile)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if !running {
+		fmt.Fprintln(stdout, "mt is not running")
+		return 0
+	}
+	if err := terminate(pid); err != nil {
+		return fail(stderr, err)
+	}
+	deadline := time.Now().Add(stopWait)
+	for {
+		alive, err := processAlive(pid)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if !alive {
+			fmt.Fprintf(stdout, "stopped (pid %d)\n", pid)
+			return 0
+		}
+		if time.Now().After(deadline) {
+			return fail(stderr, fmt.Errorf("mt did not stop within %s (pid %d)", stopWait, pid))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // parseDaemonReport reads the line the daemon child sent down its pipe: ok

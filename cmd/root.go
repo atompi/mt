@@ -42,6 +42,8 @@ var (
 	cfgFile  string
 	debug    bool
 	daemon   bool
+	stop     bool
+	status   bool
 	exitCode int
 )
 
@@ -55,6 +57,8 @@ var rootCmd = &cobra.Command{
 			debug:       debug,
 			daemon:      daemon,
 			daemonGiven: cmd.Flags().Changed("daemon"),
+			stop:        stop,
+			status:      status,
 		}, os.Stdout, os.Stderr)
 		return nil
 	},
@@ -75,6 +79,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file path (default is $HOME/.mt.yaml)")
 	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "log every request")
 	rootCmd.PersistentFlags().BoolVarP(&daemon, "daemon", "d", false, "run in the background")
+	rootCmd.PersistentFlags().BoolVar(&stop, "stop", false, "stop the running daemon")
+	rootCmd.PersistentFlags().BoolVar(&status, "status", false, "report whether mt is running")
 }
 
 // invocation is one mt command as it was given: the config file, empty for
@@ -89,12 +95,25 @@ type invocation struct {
 	stop, status        bool
 }
 
-// run is mt: it loads the configuration, opens the log file, and then serves
-// in the foreground, or starts the daemon that serves in the background when
-// asked to, unless it is that daemon itself. It returns the exit code and
-// reports every error itself, on stderr; stdout carries the one line mt -d
-// prints on success.
+// run is mt: it loads the configuration, and then either answers --stop or
+// --status from the pid file alone, or opens the log file and serves in the
+// foreground, or starts the daemon that serves in the background when asked
+// to, unless it is that daemon itself. It returns the exit code and reports
+// every error itself, on stderr; stdout carries the one line mt -d prints on
+// success and the answer a control command gives.
 func run(ctx context.Context, in invocation, stdout, stderr io.Writer) int {
+	// The daemon switch is what the command line said, -d and --daemon=false
+	// alike; server.daemon does not count, or --stop could never stop a
+	// configuration that runs as a daemon.
+	controls := 0
+	for _, asked := range []bool{in.stop, in.status, in.daemon || in.daemonGiven} {
+		if asked {
+			controls++
+		}
+	}
+	if controls > 1 {
+		return fail(stderr, errors.New("--stop, --status and --daemon cannot be combined"))
+	}
 	if in.config == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -112,6 +131,23 @@ func run(ctx context.Context, in invocation, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(in.config)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	// The control commands answer from the pid file alone, so they come
+	// before the log file: they must work even where it cannot be created.
+	if in.status {
+		running, pid, err := daemonStatus(cfg.PidFilePath())
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if running {
+			fmt.Fprintf(stdout, "running (pid %d)\n", pid)
+			return 0
+		}
+		fmt.Fprintln(stdout, "not running")
+		return 3
+	}
+	if in.stop {
+		return stopDaemon(cfg.PidFilePath(), stdout, stderr)
 	}
 	if err := openLogFile(cfg.Log.File); err != nil {
 		return fail(stderr, fmt.Errorf("log file %s: %w", cfg.Log.File, err))
@@ -138,7 +174,7 @@ func run(ctx context.Context, in invocation, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// fail reports err on stderr and returns the exit code of every failed start.
+// fail reports err on stderr and returns 1, the exit code of every failure.
 func fail(stderr io.Writer, err error) int {
 	fmt.Fprintf(stderr, "Error: %v\n", err)
 	return 1
