@@ -6,10 +6,19 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode"
 
 	"go.yaml.in/yaml/v3"
+)
+
+const (
+	DefaultLogFile       = "logs/mt.log"
+	DefaultLogLevel      = "info"
+	DefaultLogMaxSize    = 100
+	DefaultLogMaxBackups = 30
 )
 
 type Bridge struct {
@@ -22,8 +31,37 @@ type Bridge struct {
 	Env       []map[string]string `yaml:"env"`
 }
 
+type Log struct {
+	File       string `yaml:"file"`
+	Level      string `yaml:"level"`
+	MaxSize    int    `yaml:"max_size"`
+	MaxBackups int    `yaml:"max_backups"`
+}
+
+type Server struct {
+	Daemon  bool   `yaml:"daemon"`
+	PidFile string `yaml:"pid_file"`
+}
+
 type Root struct {
-	MCPs []Bridge `yaml:"mcps"`
+	Log    Log      `yaml:"log"`
+	Server Server   `yaml:"server"`
+	MCPs   []Bridge `yaml:"mcps"`
+}
+
+// rawLog holds the log section as written: pointers tell an unset
+// max_size or max_backups apart from an explicit 0, which is valid.
+type rawLog struct {
+	File       string `yaml:"file"`
+	Level      string `yaml:"level"`
+	MaxSize    *int   `yaml:"max_size"`
+	MaxBackups *int   `yaml:"max_backups"`
+}
+
+type rawRoot struct {
+	Log    rawLog   `yaml:"log"`
+	Server Server   `yaml:"server"`
+	MCPs   []Bridge `yaml:"mcps"`
 }
 
 func Load(path string) (Root, error) {
@@ -32,20 +70,74 @@ func Load(path string) (Root, error) {
 		return Root{}, err
 	}
 	defer f.Close()
-	var root Root
+	var raw rawRoot
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
-	if err := dec.Decode(&root); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		if errors.Is(err, io.EOF) {
 			// An empty file, or one holding only comments and directives.
 			return Root{}, fmt.Errorf("config file %s is empty", path)
 		}
 		return Root{}, err
 	}
+	if err := raw.Log.validate(raw.Server); err != nil {
+		return Root{}, err
+	}
+	root := Root{MCPs: raw.MCPs}
 	if err := root.Validate(); err != nil {
 		return Root{}, err
 	}
+	root.Log = raw.Log.withDefaults()
+	root.Server = raw.Server
 	return root, nil
+}
+
+func (l rawLog) validate(s Server) error {
+	if l.File != "" && strings.TrimSpace(l.File) == "" {
+		return errors.New("log: file must not be blank")
+	}
+	switch strings.ToLower(l.Level) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return errors.New("log: level must be debug, info, warn or error")
+	}
+	if l.MaxSize != nil && *l.MaxSize < 1 {
+		return errors.New("log: max_size must be at least 1")
+	}
+	if l.MaxBackups != nil && *l.MaxBackups < 0 {
+		return errors.New("log: max_backups must not be negative")
+	}
+	if s.PidFile != "" && strings.TrimSpace(s.PidFile) == "" {
+		return errors.New("server: pid_file must not be blank")
+	}
+	return nil
+}
+
+func (l rawLog) withDefaults() Log {
+	out := Log{File: l.File, Level: strings.ToLower(l.Level)}
+	if out.File == "" {
+		out.File = DefaultLogFile
+	}
+	if out.Level == "" {
+		out.Level = DefaultLogLevel
+	}
+	out.MaxSize = DefaultLogMaxSize
+	if l.MaxSize != nil {
+		out.MaxSize = *l.MaxSize
+	}
+	out.MaxBackups = DefaultLogMaxBackups
+	if l.MaxBackups != nil {
+		out.MaxBackups = *l.MaxBackups
+	}
+	return out
+}
+
+func (r Root) PidFilePath() string {
+	if r.Server.PidFile != "" {
+		return r.Server.PidFile
+	}
+	name := filepath.Base(r.Log.File)
+	return filepath.Join(filepath.Dir(r.Log.File), strings.TrimSuffix(name, filepath.Ext(name))+".pid")
 }
 
 func (r Root) Validate() error {

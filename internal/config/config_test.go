@@ -87,6 +87,12 @@ func TestValidate_ReportsTheLocation(t *testing.T) {
 		{"token with space", "mcps:\n- name: a\n  listen: 127.0.0.1:8080\n  token: two words\n  cmd: x\n", "mcps[0] (a): token"},
 		{"env entry with two keys", oneValid + "  env:\n  - ABC: abc\n    BCD: bcd\n", "mcps[0] (a): env entry must have exactly one key"},
 		{"env entry with empty key", oneValid + "  env:\n  - \"\": v\n", "mcps[0] (a): env key must not be empty"},
+		{"unknown log level", oneValid + "log:\n  level: verbose\n", "log: level"},
+		{"zero max_size", oneValid + "log:\n  max_size: 0\n", "log: max_size"},
+		{"negative max_backups", oneValid + "log:\n  max_backups: -1\n", "log: max_backups"},
+		{"blank log file", oneValid + "log:\n  file: \"  \"\n", "log: file"},
+		{"blank pid file", oneValid + "server:\n  pid_file: \" \"\n", "server: pid_file"},
+		{"unknown field under log", oneValid + "log:\n  levle: info\n", "levle"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -95,6 +101,51 @@ func TestValidate_ReportsTheLocation(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tt.want, err)
 			}
 		})
+	}
+}
+
+func TestLoad_LogAndServerDefaults(t *testing.T) {
+	got, err := Load(writeFile(t, oneValid, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Log{File: DefaultLogFile, Level: DefaultLogLevel, MaxSize: DefaultLogMaxSize, MaxBackups: DefaultLogMaxBackups}
+	if got.Log != want || got.Server != (Server{}) {
+		t.Errorf("log = %+v, server = %+v; want %+v and the zero server", got.Log, got.Server, want)
+	}
+	if got.PidFilePath() != "logs/mt.pid" {
+		t.Errorf("pid file = %q, want logs/mt.pid", got.PidFilePath())
+	}
+}
+
+func TestLoad_LogAndServerValues(t *testing.T) {
+	doc := "log:\n  file: /var/log/mt/mt.log\n  level: WARN\n  max_size: 5\n  max_backups: 0\nserver:\n  daemon: true\n  pid_file: /run/mt.pid\n" + oneValid
+	got, err := Load(writeFile(t, doc, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Log{File: "/var/log/mt/mt.log", Level: "warn", MaxSize: 5, MaxBackups: 0}
+	if got.Log != want {
+		t.Errorf("log = %+v, want %+v", got.Log, want)
+	}
+	if !got.Server.Daemon || got.Server.PidFile != "/run/mt.pid" || got.PidFilePath() != "/run/mt.pid" {
+		t.Errorf("server = %+v, pid file = %q", got.Server, got.PidFilePath())
+	}
+}
+
+func TestPidFilePath_FollowsTheLogFile(t *testing.T) {
+	for _, tt := range []struct {
+		root Root
+		want string
+	}{
+		{Root{Log: Log{File: "logs/mt.log"}}, "logs/mt.pid"},
+		{Root{Log: Log{File: "/var/log/mt/server.log"}}, "/var/log/mt/server.pid"},
+		{Root{Log: Log{File: "/var/log/mt/archive"}}, "/var/log/mt/archive.pid"},
+		{Root{Log: Log{File: "/var/log/mt/a.log"}, Server: Server{PidFile: "/run/mt.pid"}}, "/run/mt.pid"},
+	} {
+		if got := tt.root.PidFilePath(); got != tt.want {
+			t.Errorf("PidFilePath() with %+v = %q, want %q", tt.root, got, tt.want)
+		}
 	}
 }
 
