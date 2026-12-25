@@ -2,6 +2,8 @@
 
 日期：2026-12-24
 
+关联：[文件日志与守护进程（设计）](2026-12-25-mt-logging-and-daemon-design.md)。日志与守护进程以该文为准。
+
 ## 1. 意图
 
 `mt` 是一个常驻进程。它读取一份 YAML 配置，为其中每个条目开一个 HTTP 监听地址，把一个只能通过 stdio 启动的本地 MCP server 暴露成 Streamable HTTP 端点，并要求 bearer token 鉴权。
@@ -179,7 +181,7 @@ mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一
 **启动子进程**：
 
 - `exec.Command(cmd, args...)`，设置 `Env`（见 5.1）。
-- `Stderr` 接到 mt 的 stderr，每行加 `[name]` 前缀，方便看到上游 server 自己的日志。
+- 上游的 stderr 每个非空行记成一条带桥名的 WARN 日志，见新设计 5.5。
 - stdin 和 stdout 不自己设置，交给 SDK 的 `mcp.CommandTransport` 接管。
 
 **建立会话**：`mcp.NewClient(impl, opts)`，再 `client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, sessionOpts)`。
@@ -344,7 +346,7 @@ mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一
 
 ### 5.9 日志与关闭
 
-- `slog` 文本格式，输出到 stderr。
+- `slog` 文本格式，写进日志文件，非守护模式同时写 stderr，见新设计 5.2。
 - Info 级别：桥启动（名称、监听地址、模式）；上游进程启动和退出（名称、pid、退出状态）；鉴权失败。
 - Debug 级别（`--debug` 开启）：每个下游请求的方法和名称，在转发中间件里记录。不用 SDK 的 `OnRequestSummary` 回调，因为它只给方法和请求 ID，没有工具名。
 - SDK 自己的记录（`server connecting`、`server session connected`、`session initialized`、`client log level set`、`server session disconnected`，以及 `resource updated notification sent` 等）在 Debug 级别：mt 交给 SDK（HTTP 处理器、代理 Server、上游客户端）的 logger 把 Warn 以下的记录降为 Debug，所以它们只在 `--debug` 下出现；Warn 及以上保持原级别。mt 自己的日志不经过这个 logger，级别不变。不用 SDK 的 `MCPGODEBUG=demotesessionlifecyclelog`，那不是给发布二进制用的开关。
@@ -463,7 +465,7 @@ mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一
 8. `--debug` 开关，用于输出请求级摘要。
 9. 配置文件权限过宽时输出警告。
 10. 未指定 `--config` 时找 `$HOME/.mt.yaml`，找不到就报错退出。
-11. 上游的 stderr 加前缀后转到 mt 的 stderr。
+11. 上游的 stderr 加前缀后转到 mt 的 stderr（2026-12-25 起改为记成日志行）。
 12. 用标准库的 `http.CrossOriginProtection` 做 Origin 校验。
 
 独立审阅后改的：

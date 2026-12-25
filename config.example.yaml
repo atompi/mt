@@ -4,6 +4,22 @@
 # pass a copy with `mt --config <file>`. Replace both tokens before you start:
 # anyone who knows a bridge's token can use its upstream. Keep the copy
 # readable by you alone (chmod 600), or mt warns about it on every start.
+
+# Where the logs go. A missing directory is created. The file is rotated once
+# it reaches max_size MB, and the latest max_backups rotated files are kept
+# (0 keeps them all). Level is debug, info, warn or error.
+log:
+  file: logs/mt.log
+  level: info
+  max_size: 100
+  max_backups: 30
+
+# Run in the background with `mt -d`, or set daemon: true. The pid file is
+# used in that mode only; by default it sits beside the log file.
+server:
+  daemon: false
+  # pid_file: logs/mt.pid
+
 mcps:
   # A stateful bridge, the default when `stateless` is left out. Each client
   # session gets an upstream process of its own, which exits with the

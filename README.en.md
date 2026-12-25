@@ -8,11 +8,12 @@ Many MCP servers can only be used through stdio, on the machine they run on. mt 
 
 ## Features
 
-- One YAML file for any number of MCP servers, each with its own listen address, token, upstream process and log prefix.
+- One YAML file for any number of MCP servers, each with its own listen address, token, upstream process and tag in the log.
 - Both generations of the MCP protocol; a `stateless` switch per bridge selects which one to serve (see [Choosing a mode](#choosing-a-mode)).
 - Bearer token authentication, checked before the request body is read.
 - As transparent to the client as possible: tools, prompts, resources, notifications, cancellation, multi-round requests and upstream-initiated requests are relayed as they are.
 - The upstream processes are managed: one ends with its session, and a shared one is restarted after it exits.
+- Logs go to a file that rotates by itself, and `-d` runs mt in the background.
 
 ## Requirements
 
@@ -28,7 +29,7 @@ make
 bin/mt --help
 ```
 
-`make help` lists the other targets: `run`, `test`, `fmt`, `check` and `clean`. Every build refreshes that copy of the example, so keep a configuration of your own somewhere else, such as `~/.mt.yaml`.
+`make help` lists the other targets: `run`, `test`, `fmt`, `check` and `clean`. Every build refreshes that copy of the example, so keep a configuration of your own somewhere else, such as `~/.mt.yaml`. mt writes its default log file, `logs/mt.log`, under the directory it is started from, so `make run` leaves a `logs/` directory in the repository; `.gitignore` already ignores it.
 
 ## Quick start
 
@@ -48,6 +49,7 @@ bin/mt --help
    bin/mt --config path/to/config.yaml      # or a file of your choice
    bin/mt --config bin/config.example.yaml  # such as the copy `make` put beside it
    bin/mt --debug                           # also log every request
+   bin/mt -d                                # in the background, see [Running in the background](#running-in-the-background)
    ```
 
 3. Connect a client. With MCP Inspector against the stateless bridge of the example:
@@ -62,6 +64,13 @@ bin/mt --help
 Without `--config`, mt reads `$HOME/.mt.yaml`. A missing file is an error (`config file not found`). The complete, commented example is [`config.example.yaml`](config.example.yaml).
 
 ```yaml
+log:
+  file: logs/mt.log
+  level: info
+  max_size: 100
+  max_backups: 30
+server:
+  daemon: false
 mcps:
 - name: my-server
   listen: 127.0.0.1:8080
@@ -75,9 +84,25 @@ mcps:
   - API_KEY: value
 ```
 
+Logging and the background mode each take one section, and both can be left out:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `log.file` | `logs/mt.log` | The log file. A relative path is relative to the working directory mt is started from. |
+| `log.level` | `info` | One of `debug`, `info`, `warn`, `error`, in any case. |
+| `log.max_size` | `100` | The size in MB at which the file is rotated. Must be at least 1. |
+| `log.max_backups` | `30` | How many rotated files to keep. `0` keeps them all. |
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `server.daemon` | `false` | Whether to run in the background. `-d` on the command line wins over it. |
+| `server.pid_file` | A `.pid` file beside the log file | Read and written in daemon mode only. The name is the log file's name without its extension plus `.pid`: `logs/mt.log` goes with `logs/mt.pid`. |
+
+The fields of each bridge:
+
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | The bridge's name, unique in the file. It tags the bridge's log lines and prefixes its upstream's stderr. |
+| `name` | yes | The bridge's name, unique in the file. It tags the bridge's log lines and the lines logged from its upstream's stderr. |
 | `listen` | yes | The `host:port` to listen on. No two bridges may share one. |
 | `token` | yes | The bearer token clients must send. Not empty; no whitespace or control characters. |
 | `stateless` | no | The mode switch, `false` by default. See the next section. |
@@ -174,12 +199,29 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - **No TLS, no OAuth.** Terminate TLS at a reverse proxy when clients are not on the same host. While mt listens on a loopback address it accepts only requests whose `Host` header is a loopback name as well, which is the SDK's DNS-rebinding protection. A reverse proxy on the same machine must therefore set the `Host` it forwards to a loopback one, or its requests get 403.
 - **No browser access.** Cross-site requests from a browser are rejected with 403; CORS is not supported.
 - **No quotas.** There is no limit on sessions or upstream processes, so a client that holds a token can start as many as it likes.
+- **Log file.** A log file mt creates is mode 0600; other users cannot read it.
+- **Stopping.** `--stop` sends SIGTERM only to the process the pid file names.
 
-## Logging and shutdown
+## Logging
 
-- Logs are text on stderr. At Info: bridges starting, upstream processes starting and exiting (with the pid and the reason), and failed authentication. The upstream's own stderr follows, each line prefixed with `[name] `.
+- Logs are `slog` text. Outside daemon mode mt writes both the log file and stderr, and both get the same records; a daemon started with `-d` writes the file alone.
+- The default file is `logs/mt.log`; a relative path is relative to the working directory mt is started from. A missing directory is created. A new file is mode 0600; an existing file keeps its contents and permissions.
+- The level comes from `log.level`, `info` by default. `--debug` is the same as `log.level: debug` and wins over the configuration.
+- At Info: bridges starting, upstream processes starting and exiting (with the pid and the reason), and failed authentication. Each non-empty line of the upstream's own stderr is logged as a WARN carrying the bridge's name.
 - `--debug` adds one line per request with its method and the name of the tool, prompt or resource. Arguments and tokens are never logged.
-- Ctrl+C or SIGTERM closes every session and upstream process, then mt exits.
+- Once the file reaches `log.max_size` it is rotated: it is renamed to a file named after the moment of rotation in local time, such as `mt-2026-12-25T10-30-00.000.log`, in the same directory and not compressed, and only the latest `log.max_backups` rotated files are kept.
+- A failed write is silent: `slog` drops the errors of writing, and in daemon mode there is nowhere else to report it. Once the trouble is over, the next write reopens the file and logging recovers on its own.
+- One log file serves one mt process. Two processes writing the same file interfere with each other's rotation.
+
+## Running in the background
+
+- `bin/mt -d` runs mt in the background: it takes no terminal and survives the terminal going away. `server.daemon: true` does the same; when `-d` or `--daemon` is on the command line, the command line wins, and `--daemon=false` overrides a `true` in the configuration.
+- On success the command returns at once and prints one line, `mt started in the background (pid N), logs: logs/mt.log`, with exit code 0. A configuration error, a log file that cannot be created or a port in use is reported on the terminal, exit code 1, leaving no process and no pid file behind.
+- `bin/mt --status` prints `running (pid N)` with exit code 0 while mt runs, and `not running` with exit code 3 otherwise.
+- `bin/mt --stop` sends SIGTERM to a running mt and prints `stopped (pid N)` once it is gone, exit code 0; when nothing runs it prints `mt is not running`, exit code 0. It waits at most 25 seconds; a timeout is an error with exit code 1. It never sends SIGKILL, which would leave the upstream processes behind. `--stop`, `--status` and `-d` cannot be combined.
+- Both commands find the process through the pid file. It is created and removed in daemon mode only; `server.pid_file` decides where, by default beside the log file: `logs/mt.log` goes with `logs/mt.pid`. Once the pid file is gone, only `kill` can stop mt.
+- Daemon mode, `--stop` and `--status` are for Linux and macOS only; elsewhere mt fails with `daemon mode is only supported on Linux and macOS`. For a long-running installation prefer a service manager such as systemd; mt does not restart itself after a crash.
+- In the foreground, Ctrl+C and SIGTERM behave as before: every session and upstream process is closed, then mt exits with code 0. The daemon ignores SIGHUP and runs the same shutdown on SIGTERM.
 
 ## Known limitations
 
@@ -188,8 +230,15 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - When the upstream also speaks the newer protocol generation, its log notifications do not reach the client. Progress and list-changed notifications do.
 - If an upstream does not answer a method it does not know, the first connection of each bridge waits up to 60 seconds before falling back to a direct handshake.
 - On a stateful bridge, the upstream's own requests travel on the session's standalone SSE stream, which the client has to keep open.
+- Logs rotate by size only, not by day, and a rotated file is named after the moment of rotation.
+- A failed log write is silent, and in daemon mode there is nowhere else to report it; logging recovers on its own once the trouble is over.
+- A single log line longer than `log.max_size` does not make it into the file. Log lines are a few KB at most, so this does not happen in practice.
+- One log file serves one mt process.
+- A pid may be reused by another process. `--stop` goes by the pid file alone, so on a reuse it sends SIGTERM to that unrelated process. This takes a process that died unexpectedly, its pid file still there and the pid reused in between, all at once.
+- Once the pid file is gone, only `kill` can stop mt.
+- There is no restart after a crash; use systemd for that.
 
-The complete list is section 7 of the [design document](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md), which is written in Chinese.
+The complete list for the bridges is section 7 of the [design document](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md), which is written in Chinese; the one for logging and the background mode is section 7 of the [design document for file logging and daemon mode](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md).
 
 ## Development
 

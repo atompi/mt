@@ -257,6 +257,49 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
 10. 上游往 stderr 写一行：两个目的地各出现一条 WARN，带着桥名和这一行的内容。
 11. 原有测试全部通过。
 
+## 10. 联调记录（2026-12-25）
+
+真实二进制（`make` 产出的 `bin/mt`）、真实 stdio server、真实 HTTP 客户端，按实施计划任务 6 的八个检查跑一遍。全部在一个 `mktemp -d` 建的临时目录里进行，它同时是工作目录，所以默认的 `logs/mt.log` 和 `logs/mt.pid` 落在那里；跑完后目录已删除。端口用的是计划里的 18080，机器上空闲。token 是占位值 `e2e-secret`。只按进程号停本次启动的进程。
+
+配置照计划：一座有状态桥 `noisy`，上游是 `sh -c`，先往 stderr 写两万行，再 `exec npx -y @modelcontextprotocol/server-everything`；`log.max_size: 1`、`log.max_backups: 2`，让轮转真的发生。
+
+**软件与版本。**
+
+| 角色 | 软件 | 版本 |
+| --- | --- | --- |
+| mt | 本仓库 `make` | 6f4fab6 |
+| 上游 | `npx -y @modelcontextprotocol/server-everything` | 2.5.0，本机 npx 缓存里已有，这次没有下载 |
+| HTTP 客户端 | `npx @modelcontextprotocol/inspector --cli` | 2.20.0 |
+| HTTP 客户端 | curl 手造请求 | 8.24.0 |
+| 占端口的进程 | `python3 -m http.server` | 3.15.3 |
+| 运行环境 | node / npm | 26.15.0 / 12.2.3 |
+
+**步骤与结果。** 八个检查全部符合预期，联调中没有发现缺陷，代码没有改动。
+
+1. `mt -d`：约 50 毫秒返回，退出码 0，标准输出 `mt started in the background (pid 1429525), logs: logs/mt.log`。子进程挂在 pid 1 下，自成会话，没有控制终端。`logs/` 0755，pid 文件和日志文件 0600。
+2. `mt --status`：`running (pid 1429525)`，退出码 0；`ss` 看到 18080 由该进程监听。日志里有一条 `bridge listening`。
+3. Inspector `tools/list`：列出 23 个工具。
+4. `logs/` 里是 `mt.log` 和两个旧文件 `mt-2026-12-25T16-54-07.795.log`、`mt-2026-12-25T16-54-07.827.log`，没有更多（文件名是本地时间）。三个文件里 `msg="upstream stderr"` 共 20004 条：`noisy line 1` 到 `noisy line 20000` 每条都在，另外 4 条是 server-everything 自己的 stderr（npm 的弃用提示、npx 回显的两行命令行、`Starting default (STDIO) server...`）。`logs/` 下所有文件里搜不到 `e2e-secret`，也搜不到 `Bearer`。
+5. 再跑一次 `mt -d`：退出码 1，stderr 有 `Error: mt is already running (pid 1429525)`；pid 文件没变，仍然只有那一个守护进程。
+6. 先用 curl `initialize` 开一个有状态会话并保持，让停的时候有活着的上游；日志记下上游 pid 1433100，`pstree` 记下整棵树（`npm exec` → `sh` → `node`）。`mt --stop`：约 110 毫秒后打印 `stopped (pid 1429525)`，退出码 0，没有 stderr 输出。之后 `mt --status` 打印 `not running`，退出码 3；`logs/mt.pid` 不在了；守护进程、1433100 和它的全部后代都已不在，`pgrep` 找不到任何带该配置路径的进程，18080 已释放。日志最后一条是 `upstream process exited pid=1433100 reason=closed`，记在守护进程退出之前。
+7. 用 `python3 -m http.server` 占住 18080（pid 1434166）后跑 `mt -d`：退出码 1，stderr 是 `Error: bridge noisy: listen 127.0.0.1:18080: listen tcp 127.0.0.1:18080: bind: address already in use`；没有 pid 文件，没有残留进程。子进程自己往日志文件里记了一条 `mt stopped with an error`。然后按 pid 停掉占端口的进程，端口释放。
+8. 前台 `mt --debug &`（pid 1434887）：Inspector `tools/call` 的 `echo`（`--tool-arg message=hi`）返回 `Echo: hi`。stderr 和 `logs/mt.log` 里各有一条 `method=tools/call`，带 `name=echo`；stderr 和日志里都搜不到 `hi` 和 `e2e-secret`。对它发 SIGTERM，退出码 0，端口释放，没有残留。
+
+**观察（都不是缺陷，代码没有改）。**
+
+- `mt -d` 的父进程进入守护流程之前照常记了配置文件权限告警，所以终端上先有一行 warn（测试用的配置是 0664），然后才是成功的那一行；第 5 步里是先 warn 再 `Error:`。这是 5.3 的顺序，前四步在父进程里执行，告警是第 4 步。
+- `upstream process started` 记在上游连上会话的时候，不是进程启动的时候，所以上游启动期间写的 stderr（这里是两万行噪声）在日志里出现在它前面。这次上游从启动到连上约 9 秒，几乎全是 `npx` 启动 server-everything 的时间。主设计 5.7 说明了这个顺序（启动日志在绑定时的锁下写入），本次没有改。
+- 两个目的地得到同一组记录：第 8 步里 stderr 的 20017 行，与日志文件（含轮转出去的旧文件）里该次运行的行逐条相同。运行中发生的两次轮转把最早的一行（`method=initialize`）挪进了旧文件，所以只看当前的 `mt.log` 会少一行。
+- Inspector CLI 的参数名是 `--tool-arg`，不是 `--tool-argument`。
+
+**没有验证的。**
+
+- `--stop` 超时（25 秒）：没有制造一个停不掉的守护进程。
+- `--daemon=false` 盖过配置里的 `true`、`server.daemon: true`、`server.pid_file` 改位置、`log.level: warn`：只有单元测试覆盖（任务 1 到 5），这次联调没有单独跑。
+- 守护进程在终端关闭后继续运行：只在代码里确认了忽略 SIGHUP，没有真的关终端。
+- 子进程没汇报就退出时的 `mt exited before it was ready`、控制参数冲突的报错、不支持的平台：没有制造这些情况。
+- Windows 构建：没有在 Windows 上构建或运行。
+
 ## 附：依据
 
 路径相对模块根目录，行号对应所列版本。

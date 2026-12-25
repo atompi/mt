@@ -8,11 +8,12 @@
 
 ## 特性
 
-- 一份 YAML 配置可以写任意多个 MCP 服务器，各自有独立的监听地址、token、上游进程和日志前缀。
+- 一份 YAML 配置可以写任意多个 MCP 服务器，各自有独立的监听地址、token、上游进程和日志里的标记。
 - 新旧两代 MCP 协议都支持，每座桥用 `stateless` 开关选择服务哪一代（见[选择模式](#选择模式)）。
 - bearer token 鉴权，在读取请求体之前完成。
 - 对客户端尽量透明：工具、提示、资源、通知、取消、多轮请求和上游发起的请求都原样转发。
 - 上游进程由 mt 管理：随会话结束而退出，共享的上游退出后自动重启。
+- 日志写进自动轮转的文件，也能用 `-d` 在后台运行。
 
 ## 环境要求
 
@@ -28,7 +29,7 @@ make
 bin/mt --help
 ```
 
-`make help` 列出其余目标：`run`、`test`、`fmt`、`check` 和 `clean`。每次构建都会重新复制这份示例，所以要留一份自己的配置，请放在别处，例如 `~/.mt.yaml`。
+`make help` 列出其余目标：`run`、`test`、`fmt`、`check` 和 `clean`。每次构建都会重新复制这份示例，所以要留一份自己的配置，请放在别处，例如 `~/.mt.yaml`。mt 在哪个目录下运行，默认的 `logs/mt.log` 就生成在那个目录下，所以 `make run` 之后仓库里会多出一个 `logs/`；它已被 `.gitignore` 忽略。
 
 ## 快速开始
 
@@ -48,6 +49,7 @@ bin/mt --help
    bin/mt --config path/to/config.yaml      # 或指定别的文件
    bin/mt --config bin/config.example.yaml  # 比如 `make` 放在旁边的副本
    bin/mt --debug                           # 同时记录每个请求
+   bin/mt -d                                # 在后台运行，见[后台运行](#后台运行)
    ```
 
 3. 连接客户端。以 MCP Inspector 连示例里的无状态桥为例：
@@ -62,6 +64,13 @@ bin/mt --help
 不带 `--config` 时，mt 读取 `$HOME/.mt.yaml`。文件不存在会报错（`config file not found`）。带注释的完整示例见 [`config.example.yaml`](config.example.yaml)。
 
 ```yaml
+log:
+  file: logs/mt.log
+  level: info
+  max_size: 100
+  max_backups: 30
+server:
+  daemon: false
 mcps:
 - name: my-server
   listen: 127.0.0.1:8080
@@ -75,9 +84,25 @@ mcps:
   - API_KEY: value
 ```
 
+日志和后台运行各由一节配置，都可以省略：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `log.file` | `logs/mt.log` | 日志文件。相对路径相对于启动时的工作目录。 |
+| `log.level` | `info` | `debug`、`info`、`warn`、`error` 之一，不区分大小写。 |
+| `log.max_size` | `100` | 单个文件写到多大（MB）时轮转，必须不小于 1。 |
+| `log.max_backups` | `30` | 最多保留多少个旧文件。`0` 表示不限制。 |
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `server.daemon` | `false` | 是否在后台运行。命令行的 `-d` 优先于它。 |
+| `server.pid_file` | 日志文件旁边的 `.pid` 文件 | 只在守护模式下读写。文件名取日志文件名去掉扩展名再加 `.pid`：`logs/mt.log` 对应 `logs/mt.pid`。 |
+
+每座桥的字段：
+
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `name` | 是 | 桥的名字，在文件内唯一。它标记这座桥的日志，也作为上游 stderr 的前缀。 |
+| `name` | 是 | 桥的名字，在文件内唯一。它标记这座桥的日志，也标记它的上游 stderr 写进日志的那些行。 |
 | `listen` | 是 | 监听的 `host:port`，桥与桥之间不能重复。 |
 | `token` | 是 | 客户端必须携带的 bearer token。不能为空，不能含空白或控制字符。 |
 | `stateless` | 否 | 模式开关，默认 `false`。见下一节。 |
@@ -174,12 +199,29 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - **没有 TLS，也没有 OAuth。** 客户端不在同一台机器上时，用反向代理终止 TLS。mt 监听在回环地址上时，只接受 `Host` 头也是回环名字的请求，这是 SDK 的防 DNS 重绑定保护。因此同机上的反向代理必须把转发的 `Host` 设成回环名字，否则请求会得到 403。
 - **不允许浏览器访问。** 来自浏览器的跨站请求被拒绝（403），不支持 CORS。
 - **没有配额。** 会话数和上游进程数都没有上限，持有 token 的客户端想启动多少都可以。
+- **日志文件。** mt 新建的日志文件权限是 0600，别的用户读不到。
+- **停止。** `--stop` 只对 pid 文件里记着的进程发 SIGTERM。
 
-## 日志与停止
+## 日志
 
-- 日志是文本格式，输出到 stderr。Info 级别记录：桥启动、上游进程启动和退出（带 pid 和原因）、鉴权失败。上游自己的 stderr 也输出到这里，每行加 `[name] ` 前缀。
+- 日志是 `slog` 的文本格式。非守护模式同时写日志文件和 stderr，两处得到同一条记录；用 `-d` 启动的守护进程只写文件。
+- 默认文件是 `logs/mt.log`，相对路径相对于启动时的工作目录。目录不存在就创建；新建的文件权限 0600，已有的文件内容和权限不动。
+- 级别由 `log.level` 决定，默认 `info`。`--debug` 等同于 `log.level: debug`，优先于配置。
+- Info 级别记录：桥启动、上游进程启动和退出（带 pid 和原因）、鉴权失败。上游自己的 stderr 每个非空行记成一条 WARN，带桥名。
 - `--debug` 为每个请求多记一行，内容是请求的方法以及工具、提示或资源的名字。参数和 token 从不记录。
-- Ctrl+C 或 SIGTERM 会关闭所有会话和上游进程，然后 mt 退出。
+- 文件写到 `log.max_size` 就轮转：当前文件改名为 `mt-2026-12-25T10-30-00.000.log` 这样带轮转时刻（本地时间）的旧文件，放在同一目录，不压缩；只保留最新的 `log.max_backups` 个旧文件。
+- 日志写失败是静默的：`slog` 丢弃写入时的错误，守护模式下没有别的地方可报。临时故障恢复后，之后的写入会重新打开文件，自行恢复。
+- 一个日志文件只给一个 mt 进程用。两个进程写同一个文件时，轮转会互相干扰。
+
+## 后台运行
+
+- `bin/mt -d` 让 mt 在后台运行：不占终端，关掉终端也不受影响。`server.daemon: true` 效果相同；命令行上给了 `-d` 或 `--daemon` 就以命令行为准，`--daemon=false` 可以盖过配置里的 `true`。
+- 启动成功时命令立即返回，打印一行 `mt started in the background (pid N), logs: logs/mt.log`，退出码 0。配置错误、日志文件创建失败、端口被占都直接报在终端上，退出码 1，不留进程和 pid 文件。
+- `bin/mt --status`：在运行时打印 `running (pid N)`，退出码 0；否则打印 `not running`，退出码 3。
+- `bin/mt --stop`：在运行时发 SIGTERM，等它退出后打印 `stopped (pid N)`，退出码 0；本来就没在运行时打印 `mt is not running`，退出码 0。最多等 25 秒，超时报错，退出码 1。从不发 SIGKILL，那会留下上游进程。`--stop`、`--status` 和 `-d` 不能同时给。
+- 这两个命令靠 pid 文件找到进程。pid 文件只在守护模式下创建和删除，位置由 `server.pid_file` 决定，默认在日志文件旁边：`logs/mt.log` 对应 `logs/mt.pid`。pid 文件被删之后，只能用 `kill` 手动停止。
+- 守护模式、`--stop` 和 `--status` 只支持 Linux 和 macOS，别的系统上报错 `daemon mode is only supported on Linux and macOS`。长期运行建议交给 systemd 这类服务管理器，mt 自己不会在崩溃后重启。
+- 前台运行时 Ctrl+C 和 SIGTERM 的行为不变：关闭所有会话和上游进程，然后 mt 以退出码 0 退出。守护进程忽略 SIGHUP，收到 SIGTERM 时走同样的关闭流程。
 
 ## 已知限制
 
@@ -188,8 +230,15 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - 上游同时支持新的一代协议时，它发出的日志通知到不了客户端。进度通知和列表变更通知不受影响。
 - 上游对不认识的方法不应答时，每座桥的第一次连接最多要等 60 秒，才改用直接握手。
 - 在有状态桥上，上游主动发起的请求走会话的独立 SSE 流，客户端需要保持这条流打开。
+- 日志只按大小轮转，不按天，旧文件以轮转时刻命名。
+- 日志写失败是静默的，守护模式下没有别的地方可报；临时故障恢复后会自行恢复。
+- 单条日志超过 `log.max_size` 时写不进文件。日志行最多几 KB，实际碰不到。
+- 一个日志文件只供一个 mt 进程使用。
+- 进程号可能被别的进程复用。`--stop` 只凭 pid 文件判断，复用时会把 SIGTERM 发给那个不相干的进程。这只在“进程意外退出、pid 文件还在、进程号恰好被复用”时发生。
+- pid 文件被删之后，只能用 `kill` 手动停止。
+- 没有崩溃后自动重启，需要的话用 systemd。
 
-完整列表见[设计文档](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md)第 7 节。
+桥的完整列表见[设计文档](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md)第 7 节，日志与后台运行的见[文件日志与守护进程设计](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md)第 7 节。
 
 ## 开发
 
