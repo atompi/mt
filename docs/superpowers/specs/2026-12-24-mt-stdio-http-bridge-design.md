@@ -258,7 +258,8 @@ mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一
 **透传规则**：
 
 - 参数里的 `_meta` 原样转发，只删掉 `io.modelcontextprotocol/protocolVersion` 这一个键，由 SDK 客户端注入上游腿实际协商的版本。
-- `server/discover`、四个列表方法和 `resources/read` 的结果带 SDK 的缓存字段 `ttlMs` 和 `cacheScope`。`cacheScope` 在线上是必填的，缺省的含义是 `public`。SDK 自己的处理器会在应答前把缺省值填上，转发路径绕过了它们，所以代理在返回前补：上游没给就是 `public`，给了就原样保留。补的时候返回一份拷贝，不改上游的对象，因为上游走新协议腿时 SDK 客户端会把缓存的同一个列表结果交给每个请求。不补的话，空字符串会到达新协议客户端，严格的客户端把整个结果判为无效（2026-12-25 用一个 Python SDK 写的真实上游联调时发现，见第 11 节）。
+- `server/discover`、四个列表方法和 `resources/read` 的结果带 SDK 的缓存字段 `ttlMs` 和 `cacheScope`。`cacheScope` 在线上是必填的，缺省的含义是 `public`。SDK 自己的处理器会在应答前把缺省值填上，转发路径绕过了它们，所以代理在返回前补：上游没给就是 `public`，给了就原样保留。不补的话，空字符串会到达新协议客户端，严格的客户端把整个结果判为无效（2026-12-25 用一个 Python SDK 写的真实上游联调时发现，见第 11 节）。这六种结果一律返回一份拷贝，既不改也不转交上游的对象：上游走新协议腿并且设了 TTL 时，SDK 客户端会把缓存的同一个结果交给每个请求，而 SDK 在中间件返回之后还会往结果上写标注，共用的对象就会被并发的请求同时读写。
+- 转发保持上游给出的形状。SDK 自己的处理器在应答前还会做三件事，转发不做：结果同时带内容和多轮请求字段时回 -32603、把缺失的数组补成空数组、给资源内容补上 URI 和 MIME 类型。只有不合规范的上游才会碰到，这时客户端看到的就是上游给的。
 - 调用上游时使用下游处理函数的 `ctx`。这样下游取消请求时，SDK 会自动向上游发 `notifications/cancelled`。
 - 上游返回的 JSON-RPC 错误原样返回：错误码、消息、`data` 都不变。
 
@@ -574,4 +575,4 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 - `mcp/transport.go:296-345`：向上的调用只在收到响应、读循环停止或调用方 ctx 取消时退役；调用方 ctx 取消时 SDK 自己补发 `notifications/cancelled`。
 - `mcp/streamable.go:646-649`：SDK 应答 DELETE 的方式是同步调用 `ServerSession.Close`，也就是排空在途处理函数；`mcp/streamable.go:91-125`：会话空闲计时在 POST 进行期间暂停。
 - `mcp/server.go:2203-2330`：`ServerSession.handle` 在 `handleReceive`（中间件链）之前执行自己的方法门，不带现代 `_meta` 的 `server/discover` 在这里以 -32601 被拒绝，到不了中间件。
-- `mcp/protocol.go:1256-1292`、`mcp/server.go:1178-1183`：`Cacheable` 的 `ttlMs` 和 `cacheScope` 没有 `omitempty`，总是上线；`cacheScope` 缺省为 `public`，由 `normalize` 填上，而它只经 `resolveCacheable` 在 SDK 自己的列表处理器里被调用，从中间件返回的结果不经过。
+- `mcp/protocol.go:1256-1292`、`mcp/server.go:1178-1183`：`Cacheable` 的 `ttlMs` 和 `cacheScope` 没有 `omitempty`，总是上线；`cacheScope` 缺省为 `public`，由 `normalize` 填上，而它只经 `resolveCacheable` 在 SDK 自己的列表、`server/discover` 和 `resources/read` 处理器里被调用，从中间件返回的结果不经过。
