@@ -69,7 +69,7 @@ func init() {
 
 // run loads the configuration at cfgPath, defaulting to $HOME/.mt.yaml, and
 // serves one bridge per configured MCP server until ctx ends. debug turns the
-// request logs on. stderr carries both the logs and the upstream processes'.
+// request logs on. stderr carries the logs.
 func run(ctx context.Context, cfgPath string, debug bool, stderr io.Writer) error {
 	if cfgPath == "" {
 		home, err := os.UserHomeDir()
@@ -97,5 +97,5 @@ func run(ctx context.Context, cfgPath string, debug bool, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	return bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger, Stderr: stderr})
+	return bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger})
 }

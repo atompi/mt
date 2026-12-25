@@ -1,12 +1,12 @@
 package bridge
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -42,7 +42,7 @@ func TestConnectUpstream_DetectsTheUpstreamEra(t *testing.T) {
 	}{{testutil.Dual, false}, {testutil.Legacy, true}, {testutil.Modern, false}} {
 		cfg := upstreamConfig(t, tt.behavior)
 		memo := &eraMemo{}
-		u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 10*time.Second, io.Discard)
+		u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 10*time.Second, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.behavior, err)
 		}
@@ -57,7 +57,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Silent)
 	memo := &eraMemo{}
 	start := time.Now()
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	u.Close()
 
 	start = time.Now()
-	u, err = connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, io.Discard)
+	u, err = connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,22 +80,21 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 func TestConnectUpstream_DeadUpstreamTimesOutAndLeavesNoProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dead)
 	start := time.Now()
-	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 300*time.Millisecond, io.Discard)
+	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 300*time.Millisecond, nil)
 	if !errors.Is(err, ErrConnectTimeout) || time.Since(start) > 5*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
 	testutil.WaitLivePIDs(t, piddir(t, cfg), 0)
 }
 
-func TestConnectUpstream_EnvironmentAndStderr(t *testing.T) {
+func TestConnectUpstream_HandsStderrLinesToTheSink(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Env = append(cfg.Env, map[string]string{"ABC": "abc"})
-	var stderr bytes.Buffer
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, &stderr)
+	var lines []string
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, func(line []byte) { lines = append(lines, string(line)) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer u.Close()
 	ctx := context.Background()
 	for name, want := range map[string]string{"ABC": "abc", testutil.EnvBehavior: testutil.Dual, "PATH": os.Getenv("PATH")} {
 		res, err := u.session.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"report_env": name}})
@@ -103,18 +102,19 @@ func TestConnectUpstream_EnvironmentAndStderr(t *testing.T) {
 			t.Errorf("%s = %+v, %v; want %q", name, res, err, want)
 		}
 	}
-	// Read stderr only after Close: the SDK's close path joins the exec
-	// goroutine that copies stderr, making the buffer safe to read.
+	// Read lines only after the connection is over: await flushed the rest
+	// and the exec copier exited before Done closed.
 	u.Close()
-	if !strings.Contains(stderr.String(), "[abc] upstream stderr line") {
-		t.Errorf("stderr = %q", stderr.String())
+	<-u.Done()
+	if !slices.Contains(lines, "upstream stderr line") {
+		t.Errorf("stderr lines = %q", lines)
 	}
 }
 
 func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Cmd = "mt-no-such-binary"
-	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
 	if err == nil || !strings.Contains(err.Error(), "mt-no-such-binary") {
 		t.Fatalf("err = %v", err)
 	}
@@ -122,7 +122,7 @@ func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 
 func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 
 func TestUpstream_ReportsProcessExit(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, io.Discard)
+	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestConnectUpstream_TimesOutThoughAGrandchildHoldsThePipes(t *testing.T) {
 	done := make(chan result, 1)
 	start := time.Now()
 	go func() {
-		_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, io.Discard)
+		_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
 		done <- result{err, time.Since(start)}
 	}()
 	testutil.WaitLivePIDs(t, filepath.Join(dir, "grandchild"), 1) // the attempt is under way, and its process has a grandchild
@@ -193,4 +193,26 @@ func TestConnectUpstream_TimesOutThoughAGrandchildHoldsThePipes(t *testing.T) {
 	if pids := testutil.LivePIDs(dir); len(pids) != 0 {
 		t.Errorf("processes left behind: %v", pids)
 	}
+}
+
+func TestLineSplitterDropsBlankLinesAndFlushesTheRest(t *testing.T) {
+	var lines []string
+	s := newLineSplitter(func(line []byte) { lines = append(lines, string(line)) })
+	fmt.Fprint(s, "first\r\n\n   \nsecond line\nno newline yet")
+	s.flushPartial()
+	s.flushPartial()
+	if want := []string{"first", "second line", "no newline yet"}; !slices.Equal(lines, want) {
+		t.Errorf("lines = %q, want %q", lines, want)
+	}
+}
+
+func TestLineSplitterToleratesANilSink(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("a nil sink panicked: %v", r)
+		}
+	}()
+	s := newLineSplitter(nil)
+	fmt.Fprint(s, "line\n")
+	s.flushPartial()
 }

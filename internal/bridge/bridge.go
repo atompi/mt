@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"net"
 	"net/http"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -33,12 +31,10 @@ var shutdownTimeout = 20 * time.Second
 // requests. A variable so tests can shorten it.
 var idleTimeout = 2 * time.Minute
 
-// Options tunes a Bridge. A nil Logger means slog.Default(), a nil Stderr
-// means os.Stderr, a zero ConnectTimeout means 60s and a zero
-// SessionTimeout means one hour.
+// Options tunes a Bridge. A nil Logger means slog.Default(), a zero
+// ConnectTimeout means 60s and a zero SessionTimeout means one hour.
 type Options struct {
 	Logger         *slog.Logger
-	Stderr         io.Writer
 	ConnectTimeout time.Duration
 	SessionTimeout time.Duration
 }
@@ -72,9 +68,6 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
-	}
-	if o.Stderr == nil {
-		o.Stderr = os.Stderr
 	}
 	if o.ConnectTimeout <= 0 {
 		o.ConnectTimeout = defaultConnectTimeout
@@ -258,6 +251,13 @@ func (b *Bridge) getServer(req *http.Request) *mcp.Server {
 	return l.proxy()
 }
 
+// upstreamStderr records one line of an upstream's stderr as a warning. It
+// is the sink every connect of this bridge's upstreams is given, so the
+// lines come out wherever the bridge's log goes.
+func (b *Bridge) upstreamStderr(line []byte) {
+	b.logger.Warn("upstream stderr", "component", "bridge", "bridge", b.cfg.Name, "text", string(line))
+}
+
 // sharedLink returns the bridge's shared link, connecting its upstream and
 // creating its proxy server first, and doing so again whenever the upstream
 // has exited since; nil when the connect fails. The bridge's mutex is held
@@ -275,7 +275,7 @@ func (b *Bridge) sharedLink() *link {
 		}
 	}
 	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix(), shared: true}
-	u, err := connectUpstream(b.ctx, b.cfg, nil, l.sharedClientOptions(), nil, b.memo, b.opts.ConnectTimeout, b.opts.Stderr)
+	u, err := connectUpstream(b.ctx, b.cfg, nil, l.sharedClientOptions(), nil, b.memo, b.opts.ConnectTimeout, b.upstreamStderr)
 	if err != nil {
 		b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", b.cfg.Name, "error", err)
 		return nil

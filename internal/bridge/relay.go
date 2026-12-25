@@ -510,7 +510,7 @@ func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.R
 	if !ok || params == nil {
 		return next(ctx, methodInitialize, req)
 	}
-	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.relayRootsList, l.b.memo, l.b.opts.ConnectTimeout, l.b.opts.Stderr)
+	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.relayRootsList, l.b.memo, l.b.opts.ConnectTimeout, l.b.upstreamStderr)
 	if err != nil {
 		l.b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", l.b.cfg.Name, "error", err)
 		return nil, err

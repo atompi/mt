@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -45,7 +44,7 @@ func (m *eraMemo) pinned() bool { return m.legacy.Load() }
 type upstream struct {
 	session  *mcp.ClientSession
 	inbound  *inbound
-	prefixer *linePrefixer
+	splitter *lineSplitter
 	pid      int
 	done     chan struct{}
 	// release ends the connection's own context; the SDK's reader stops
@@ -105,22 +104,24 @@ func (u *upstream) settle() bool {
 // success there is pinned in memo. With memo already pinned, only the legacy
 // attempt is made. clientOpts may be nil for an identity-only client.
 // receive, when not nil, becomes a receiving middleware of the upstream
-// client, inside the one that counts the messages it handles.
-func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, memo *eraMemo, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+// client, inside the one that counts the messages it handles. stderrLines,
+// when not nil, receives each non-blank line the upstream writes to its
+// stderr.
+func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, memo *eraMemo, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
 	if impl == nil {
 		impl = &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
 	}
 	opts := upstreamClientOptions(clientOpts)
 
 	if memo != nil && memo.pinned() {
-		u, err := dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderr)
+		u, err := dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderrLines)
 		if err != nil {
 			return nil, fmt.Errorf("legacy connect: %w", err)
 		}
 		return u, nil
 	}
 
-	u, err := dialUpstream(ctx, cfg, impl, opts, receive, nil, timeout, stderr)
+	u, err := dialUpstream(ctx, cfg, impl, opts, receive, nil, timeout, stderrLines)
 	if err == nil {
 		return u, nil
 	}
@@ -128,7 +129,7 @@ func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implement
 	if !errors.Is(err, ErrConnectTimeout) {
 		return nil, first
 	}
-	u, err = dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderr)
+	u, err = dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderrLines)
 	if err != nil {
 		return nil, errors.Join(first, fmt.Errorf("legacy connect: %w", err))
 	}
@@ -162,7 +163,7 @@ func legacySessionOptions() *mcp.ClientSessionOptions {
 // ErrConnectTimeout. The attempt stays bound to ctx, the owner's lifetime
 // context, throughout: the connect's context is derived from it and lives as
 // long as the connection does.
-func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderr io.Writer) (*upstream, error) {
+func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
 	cmd := exec.Command(cfg.Cmd, cfg.Args...)
 	cmd.Env = append(os.Environ(), cfg.EnvList()...)
 	// mt owns the Cmd, so mt bounds Wait: a grandchild that inherited the
@@ -172,8 +173,8 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 	// SDK's reader and the stderr copier, so await's flushPartial never
 	// races the copier.
 	cmd.WaitDelay = upstreamWaitDelay
-	prefixer := newLinePrefixer(cfg.Name, stderr)
-	cmd.Stderr = prefixer
+	splitter := newLineSplitter(stderrLines)
+	cmd.Stderr = splitter
 
 	in := newInbound()
 	client := mcp.NewClient(impl, clientOpts)
@@ -218,7 +219,7 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 		if res.cs != nil {
 			res.cs.Close()
 		}
-		prefixer.flushPartial()
+		splitter.flushPartial()
 		if ctx.Err() != nil && res.err != nil {
 			// The owner gave up, not the timer: report the connect's own
 			// error rather than invite a legacy retry on a dead context.
@@ -228,12 +229,12 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 	}
 	if res.err != nil {
 		cancel()
-		prefixer.flushPartial()
+		splitter.flushPartial()
 		return nil, res.err
 	}
 	// cmd.Process was written by Start on the connect goroutine, which
 	// returned before res arrived on ch.
-	u := &upstream{session: res.cs, inbound: in, prefixer: prefixer, pid: cmd.Process.Pid, done: make(chan struct{}), release: cancel}
+	u := &upstream{session: res.cs, inbound: in, splitter: splitter, pid: cmd.Process.Pid, done: make(chan struct{}), release: cancel}
 	go u.await()
 	return u, nil
 }
@@ -267,27 +268,27 @@ func (u *upstream) await() {
 	u.mu.Lock()
 	u.waitErr = err
 	u.mu.Unlock()
-	u.prefixer.flushPartial()
+	u.splitter.flushPartial()
 	close(u.done)
 }
 
-// linePrefixer prefixes every complete line with [name] before passing it on.
-// Errors from the underlying writer are swallowed so that logging trouble can
-// never break the connection. Its Write is called by the single exec copy
+// lineSplitter splits an upstream's stderr into lines and hands each
+// non-blank one to sink, trimmed of surrounding whitespace; a blank line
+// carries nothing a record could be read for. The slice sink receives is
+// valid only during the call. Its Write is called by the single exec copy
 // goroutine; flushPartial runs from await once the connection is over, which
 // is after cmd.Wait returned and the copier exited, bounded by cmd.WaitDelay
 // should a grandchild hold the pipe, so the two never overlap.
-type linePrefixer struct {
-	name string
-	w    io.Writer
+type lineSplitter struct {
+	sink func(line []byte)
 	pend []byte
 }
 
-func newLinePrefixer(name string, w io.Writer) *linePrefixer {
-	return &linePrefixer{name: name, w: w}
+func newLineSplitter(sink func(line []byte)) *lineSplitter {
+	return &lineSplitter{sink: sink}
 }
 
-func (p *linePrefixer) Write(b []byte) (int, error) {
+func (p *lineSplitter) Write(b []byte) (int, error) {
 	p.pend = append(p.pend, b...)
 	for {
 		i := bytes.IndexByte(p.pend, '\n')
@@ -300,12 +301,16 @@ func (p *linePrefixer) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (p *linePrefixer) emit(line []byte) {
-	fmt.Fprintf(p.w, "[%s] %s\n", p.name, line)
+func (p *lineSplitter) emit(line []byte) {
+	line = bytes.TrimSpace(line)
+	if p.sink == nil || len(line) == 0 {
+		return
+	}
+	p.sink(line)
 }
 
 // flushPartial emits a line the upstream ended without a newline.
-func (p *linePrefixer) flushPartial() {
+func (p *lineSplitter) flushPartial() {
 	if len(p.pend) == 0 {
 		return
 	}

@@ -17,7 +17,7 @@ import (
 // quietOptions keeps the bridges' logs, the SDK's session lines included,
 // off the test output.
 func quietOptions() *Options {
-	return &Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Stderr: io.Discard}
+	return &Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
 func fixtureBridge(t *testing.T, name, listen, behavior string) config.Bridge {

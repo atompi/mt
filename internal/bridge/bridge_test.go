@@ -41,9 +41,8 @@ func (e *testEnv) logs() string {
 	return e.Logs.String()
 }
 
-// lockedWriter serializes writes to w: the bridge logger and the upstream's
-// prefixed stderr share one buffer in tests, and bytes.Buffer is not safe
-// for concurrent use.
+// lockedWriter serializes writes to w: the bridge logger writes from several
+// goroutines at once, and bytes.Buffer is not safe for concurrent use.
 type lockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer
@@ -64,7 +63,6 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 	out := &lockedWriter{w: logs}
 	opts := &Options{
 		Logger:         slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Stderr:         out,
 		ConnectTimeout: 10 * time.Second,
 	}
 	if tune != nil {
@@ -192,7 +190,7 @@ func TestBridge_RejectsCrossSiteBrowserRequests(t *testing.T) {
 func TestBridge_ServeReturnsWhenTheListenerFails(t *testing.T) {
 	cmd, args, env := testutil.Command(testutil.Legacy, t.TempDir())
 	b, err := New(config.Bridge{Name: "abc", Listen: "127.0.0.1:0", Token: "secret", Cmd: cmd, Args: args, Env: env},
-		&Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Stderr: io.Discard})
+		&Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +230,6 @@ func TestBridge_SDKSessionLinesAreLoggedAtDebug(t *testing.T) {
 		out := &lockedWriter{w: &buf}
 		env := startBridge(t, testutil.Dual, stateless, func(o *Options) {
 			o.Logger = slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
-			o.Stderr = out
 		})
 		if stateless {
 			cs := connectModern(t, env, nil)
@@ -323,4 +320,16 @@ func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
 	if _, err := cs.ListTools(context.Background(), nil); err != nil {
 		t.Errorf("a session with an open stream did not survive the idle timeout: %v", err)
 	}
+}
+
+func TestStateful_UpstreamStderrBecomesAWarnRecord(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, false, nil)
+	defer connectLegacy(t, env, nil).Close()
+	waitForLog(t, env, `level=WARN msg="upstream stderr" component=bridge bridge=abc text="upstream stderr line"`)
+}
+
+func TestStateless_UpstreamStderrBecomesAWarnRecord(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, true, nil)
+	defer connectModern(t, env, nil).Close()
+	waitForLog(t, env, `level=WARN msg="upstream stderr" component=bridge bridge=abc text="upstream stderr line"`)
 }
