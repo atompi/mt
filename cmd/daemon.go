@@ -85,7 +85,9 @@ func releasePidFile(pidFile string, pid int) {
 // stopDaemon stops the daemon pidFile names: a SIGTERM, then a probe every
 // 100ms until the process is gone or stopWait is up. It never sends SIGKILL,
 // which would leave the daemon's own children, its upstream processes,
-// behind.
+// behind. The daemon removes pidFile once its shutdown is complete, and that
+// counts as stopped too: an exited daemon still answers signal 0 where
+// nothing reaps orphans, as in a container whose init leaves them alone.
 func stopDaemon(pidFile string, stdout, stderr io.Writer) int {
 	running, pid, err := daemonStatus(pidFile)
 	if err != nil {
@@ -104,7 +106,7 @@ func stopDaemon(pidFile string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(stderr, err)
 		}
-		if !alive {
+		if !alive || pidFileGone(pidFile) {
 			fmt.Fprintf(stdout, "stopped (pid %d)\n", pid)
 			return 0
 		}
@@ -113,6 +115,14 @@ func stopDaemon(pidFile string, stdout, stderr io.Writer) int {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// pidFileGone reports whether no pid file is at path any more: removed, or
+// on a path that cannot hold one, the two cases daemonStatus reads as no
+// daemon. Any other error leaves the question open, so the caller waits on.
+func pidFileGone(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
 // parseDaemonReport reads the line the daemon child sent down its pipe: ok

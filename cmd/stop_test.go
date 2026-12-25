@@ -92,6 +92,60 @@ func TestControl_StopTimesOutWithoutKilling(t *testing.T) {
 	}
 }
 
+// A daemon that has finished shutting down still answers signal 0 where
+// nothing reaps it, as in a container whose init leaves orphans alone. Its
+// pid file is gone by then, and --stop takes that as the daemon having
+// stopped instead of waiting out stopWait for a process that will never go.
+func TestControl_StopStopsWaitingOnceThePidFileIsGone(t *testing.T) {
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
+	stubborn := exec.Command("sh", "-c", `trap "" TERM; sleep 5`)
+	if err := stubborn.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stubborn.Process.Kill(); _ = stubborn.Wait() }()
+	wait := stopWait
+	stopWait = 3 * time.Second
+	t.Cleanup(func() { stopWait = wait })
+	pidFile := c.load(t).PidFilePath()
+	if err := os.MkdirAll(filepath.Dir(pidFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(stubborn.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		code           int
+		stdout, stderr string
+		elapsed        time.Duration
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		var out, errs bytes.Buffer
+		code := run(context.Background(), invocation{config: c.path, stop: true}, &out, &errs)
+		done <- result{code, out.String(), errs.String(), time.Since(start)}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if err := os.Remove(pidFile); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-done:
+		if want := fmt.Sprintf("stopped (pid %d)", stubborn.Process.Pid); res.code != 0 || !strings.Contains(res.stdout, want) {
+			t.Errorf("--stop: exit %d, stdout %q, stderr %q; want 0 and %q", res.code, res.stdout, res.stderr, want)
+		}
+		if res.elapsed >= stopWait/2 {
+			t.Errorf("--stop took %v; want it back well within the %v of stopWait", res.elapsed, stopWait)
+		}
+	case <-time.After(stopWait + 5*time.Second):
+		t.Fatal("--stop did not return")
+	}
+	if alive, _ := processAlive(stubborn.Process.Pid); !alive {
+		t.Error("the process that ignores SIGTERM is gone; --stop must not kill it")
+	}
+}
+
 func TestControl_ControlFlagsCannotBeCombined(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	for _, in := range []invocation{
