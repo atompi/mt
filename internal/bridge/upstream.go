@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/atompi/mt/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -273,12 +274,14 @@ func (u *upstream) await() {
 }
 
 // lineSplitter splits an upstream's stderr into lines and hands each
-// non-blank one to sink, trimmed of surrounding whitespace; a blank line
-// carries nothing a record could be read for. The slice sink receives is
-// valid only during the call. Its Write is called by the single exec copy
-// goroutine; flushPartial runs from await once the connection is over, which
-// is after cmd.Wait returned and the copier exited, bounded by cmd.WaitDelay
-// should a grandchild hold the pipe, so the two never overlap.
+// non-blank one to sink without its trailing whitespace, a CRLF's carriage
+// return included. A blank line carries nothing a record could be read for;
+// the leading whitespace stays, being part of the message, a stack trace's
+// or pretty-printed JSON's. The slice sink receives is valid only during the
+// call. Its Write is called by the single exec copy goroutine; flushPartial
+// runs from await once the connection is over, which is after cmd.Wait
+// returned and the copier exited, bounded by cmd.WaitDelay should a grandchild
+// hold the pipe, so the two never overlap.
 type lineSplitter struct {
 	sink func(line []byte)
 	pend []byte
@@ -302,11 +305,11 @@ func (p *lineSplitter) Write(b []byte) (int, error) {
 }
 
 func (p *lineSplitter) emit(line []byte) {
-	line = bytes.TrimSpace(line)
-	if p.sink == nil || len(line) == 0 {
+	blank := len(bytes.TrimSpace(line)) == 0
+	if p.sink == nil || blank {
 		return
 	}
-	p.sink(line)
+	p.sink(bytes.TrimRightFunc(line, unicode.IsSpace))
 }
 
 // flushPartial emits a line the upstream ended without a newline.

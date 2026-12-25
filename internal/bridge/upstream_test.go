@@ -198,10 +198,22 @@ func TestConnectUpstream_TimesOutThoughAGrandchildHoldsThePipes(t *testing.T) {
 func TestLineSplitterDropsBlankLinesAndFlushesTheRest(t *testing.T) {
 	var lines []string
 	s := newLineSplitter(func(line []byte) { lines = append(lines, string(line)) })
-	fmt.Fprint(s, "first\r\n\n   \nsecond line\nno newline yet")
+	fmt.Fprint(s, "first\r\n\n   \n  indented  \r\nsecond line\nno newline yet")
 	s.flushPartial()
 	s.flushPartial()
-	if want := []string{"first", "second line", "no newline yet"}; !slices.Equal(lines, want) {
+	if want := []string{"first", "  indented", "second line", "no newline yet"}; !slices.Equal(lines, want) {
+		t.Errorf("lines = %q, want %q", lines, want)
+	}
+}
+
+func TestLineSplitterJoinsALineSplitAcrossWrites(t *testing.T) {
+	var lines []string
+	s := newLineSplitter(func(line []byte) { lines = append(lines, string(line)) })
+	fmt.Fprint(s, "first ha")
+	fmt.Fprint(s, "lf\nsec")
+	fmt.Fprint(s, "ond ")
+	fmt.Fprint(s, "half\n")
+	if want := []string{"first half", "second half"}; !slices.Equal(lines, want) {
 		t.Errorf("lines = %q, want %q", lines, want)
 	}
 }

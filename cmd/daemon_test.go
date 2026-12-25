@@ -216,6 +216,15 @@ func TestDaemon_ReportsABadConfigurationInTheTerminal(t *testing.T) {
 	wantNoPIDFile(t, pidFile)
 }
 
+// --debug is the only flag mt -d hands the child, and nothing else would
+// notice its loss: the daemon's level is the configuration's unless it comes.
+func TestDaemon_DebugFlagReachesTheChild(t *testing.T) {
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
+	_, logFile := daemonPID(t, runMT(t, t.TempDir(), nil, "-d", "--debug", "--config", c.path))
+	waitUntilConnected(t, c.url()).Close()
+	waitLogged(t, logFile, "method=initialize")
+}
+
 func TestDaemon_RefusesToStartTwice(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	pid := startDaemonOK(t, c)

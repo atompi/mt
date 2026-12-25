@@ -67,8 +67,8 @@ var rootCmd = &cobra.Command{
 // Execute runs mt and returns its exit code: run's, or 1 for a command line
 // cobra could not read, which cobra reports itself.
 func Execute() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 	if err := rootCmd.ExecuteContext(ctx); err != nil {
 		return 1
 	}

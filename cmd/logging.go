@@ -66,8 +66,9 @@ func openLogFile(path string) error {
 }
 
 // newLogger builds the logger mt serves with: every record goes to the
-// rotating file cfg.File and, unless stderr is nil, to stderr too. close
-// flushes the file; it cannot stop lumberjack's own backup cleanup.
+// rotating file cfg.File and, unless stderr is nil, to stderr too. close only
+// closes the file, lumberjack writing unbuffered, so there is nothing to
+// flush; it cannot stop lumberjack's own backup cleanup.
 func newLogger(cfg config.Log, level slog.Level, stderr io.Writer) (*slog.Logger, func()) {
 	file := &lumberjack.Logger{
 		Filename:   cfg.File,

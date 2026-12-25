@@ -15,6 +15,9 @@ import (
 	"github.com/atompi/mt/internal/testutil"
 )
 
+// None of these tests may run in parallel: several replace stopWait, and the
+// test for Execute replaces os.Args and os.Stdout.
+
 // control runs mt with a control flag and returns its exit code and output.
 func control(t *testing.T, c mtConfig, in invocation) (code int, stdout, stderr string) {
 	t.Helper()
@@ -42,6 +45,31 @@ func TestControl_DoesNotNeedTheLogFile(t *testing.T) {
 	code, out, errs := control(t, c, invocation{config: c.path, status: true})
 	if code != 3 || !strings.Contains(out, "not running") {
 		t.Errorf("--status: exit %d, stdout %q, stderr %q; want 3 and not running, no log file error", code, out, errs)
+	}
+}
+
+// A pid file that names no process id is an error rather than a stale file,
+// since nothing can tell what it was meant to hold: both commands refuse it
+// and leave it for somebody to look at.
+func TestControl_APidFileWithoutAPidIsAnError(t *testing.T) {
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
+	pidFile := c.load(t).PidFilePath()
+	if err := os.MkdirAll(filepath.Dir(pidFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const junk = "not a process id\n"
+	if err := os.WriteFile(pidFile, []byte(junk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, in := range map[string]invocation{"--status": {status: true}, "--stop": {stop: true}} {
+		in.config = c.path
+		code, _, errs := control(t, c, in)
+		if code != 1 || !strings.Contains(errs, "Error: ") || !strings.Contains(errs, "does not hold a process id") {
+			t.Errorf("%s: exit %d, stderr %q; want 1 and the pid file reported on stderr", name, code, errs)
+		}
+	}
+	if data, err := os.ReadFile(pidFile); err != nil || string(data) != junk {
+		t.Errorf("pid file holds %q, %v; want it left alone with %q", data, err, junk)
 	}
 }
 

@@ -30,6 +30,24 @@ func TestMultiHandler_OneFailingDestinationKeepsTheOther(t *testing.T) {
 	}
 }
 
+func TestMultiHandler_CarriesAttrsAndGroupsToEveryDestination(t *testing.T) {
+	var first, second bytes.Buffer
+	m := multiHandler{slog.NewTextHandler(&first, nil), slog.NewTextHandler(&second, nil)}
+	h := m.WithAttrs([]slog.Attr{slog.String("bridge", "abc")}).WithGroup("request")
+	r := slog.NewRecord(time.Now(), slog.LevelDebug, "relaying", 0)
+	r.AddAttrs(slog.String("method", "initialize"))
+	if err := h.Handle(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	for name, buf := range map[string]*bytes.Buffer{"first": &first, "second": &second} {
+		for _, want := range []string{`bridge=abc`, `request.method=initialize`, `msg=relaying`} {
+			if !strings.Contains(buf.String(), want) {
+				t.Errorf("the %s destination lacks %q:\n%s", name, want, buf.String())
+			}
+		}
+	}
+}
+
 func TestOpenLogFile(t *testing.T) {
 	t.Run("creates the directory and the file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "logs", "mt.log")
