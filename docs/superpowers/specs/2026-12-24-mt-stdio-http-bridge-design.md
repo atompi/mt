@@ -258,6 +258,7 @@ mt 自己拦下现代版本请求头的原因：交给 SDK 的话，它会回一
 **透传规则**：
 
 - 参数里的 `_meta` 原样转发，只删掉 `io.modelcontextprotocol/protocolVersion` 这一个键，由 SDK 客户端注入上游腿实际协商的版本。
+- `server/discover`、四个列表方法和 `resources/read` 的结果带 SDK 的缓存字段 `ttlMs` 和 `cacheScope`。`cacheScope` 在线上是必填的，缺省的含义是 `public`。SDK 自己的处理器会在应答前把缺省值填上，转发路径绕过了它们，所以代理在返回前补：上游没给就是 `public`，给了就原样保留。补的时候返回一份拷贝，不改上游的对象，因为上游走新协议腿时 SDK 客户端会把缓存的同一个列表结果交给每个请求。不补的话，空字符串会到达新协议客户端，严格的客户端把整个结果判为无效（2026-12-25 用一个 Python SDK 写的真实上游联调时发现，见第 11 节）。
 - 调用上游时使用下游处理函数的 `ctx`。这样下游取消请求时，SDK 会自动向上游发 `notifications/cancelled`。
 - 上游返回的 JSON-RPC 错误原样返回：错误码、消息、`data` 都不变。
 
@@ -524,6 +525,24 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 - 端口被占时 mt 报 `bridge <name>: listen <addr>: … bind: address already in use` 并以退出码 1 结束（5.2 的行为，顺手撞到的）。
 - npm 会把 `npx` 启动的完整命令行回显到 stderr（`npm notice run 'inspector' --cli … --header Authorization: Bearer …`），token 就在其中。这是 npm 的行为，不是 mt 的（mt 的日志里没有 token，已逐个文件核对），但在留有日志的终端或 CI 里按上面的命令行传 token 时要想到这一点。
 
+### 第二次联调（2026-12-25）：一个只说旧协议的真实上游
+
+用户给出一个实际在用的配置：`uvx minimax-coding-plan-mcp`（Python SDK 写的，上游版本 1.30.0，`env` 里带 API 密钥），`stateless: true`。它只说旧协议，所以 mt 的上游腿是旧协议，由代理替新协议客户端转换。联调时把它配成两座桥，一座 `stateless: true`，一座 `stateless: false`；监听地址改在 `127.0.0.1` 的空闲端口上，因为机器是共享的，而桥背后是用户的 API 额度。客户端仍是 Inspector CLI 2.20.0 和 curl，另用 Inspector 直连 stdio 作对照。
+
+| 检查 | 结果 |
+| --- | --- |
+| 有状态桥，Inspector 默认（旧协议） | `tools/list` 与直连 stdio 的结果解析成 JSON 后完全相同；`tools/call` 的结果与直连一致 |
+| 有状态桥，Inspector `--protocol-era auto` | 正常 |
+| 无状态桥，Inspector `--protocol-era modern` | 修复前 `tools/list` 被判无效（`cacheScope`）。修复后 `tools/list`、三个列表方法和 `tools/call` 全部成功，`tools/list` 与直连的结果相同 |
+| 客户端代际不匹配 | 旧协议客户端打无状态桥得 400 -32022，提示明确；只说新协议的客户端连有状态桥被拒 |
+| 鉴权 | 没有 token 或 token 错误得 401，并且先于模式检查；被拒绝的请求不启动上游 |
+| 密钥与 token | 上游进程（uv 包装进程和它下面的 python）的环境里有配置的两个变量，没有桥接 token；mt 的输出里两者都没有 |
+| 生命周期 | 无状态桥全程共用一个上游，杀掉它之后下一个请求自动拉起新的，没有孤儿进程；有状态桥的两个并发会话各占一个上游，DELETE 其一返回 204 且不影响另一个，已结束的会话再请求得 404；SIGTERM 后整棵进程树退出，监听端口释放 |
+
+**发现并修复的缺陷。** 无状态桥上，严格的新协议客户端（Inspector）连得上但 `tools/list` 失败：`Invalid result for tools/list … ["cacheScope"] … expected one of "public"|"private"`。mt 返回的结果里是 `"cacheScope": ""`。原因是 SDK 给 `server/discover`、四个列表和 `resources/read` 的结果类型都带了缓存字段，`cacheScope` 在线上必填、缺省为 `public`，但补缺省值的 `normalize` 只在 SDK 自己的处理器里被调用；mt 的转发中间件直接返回上游的结果，绕过了这一步。第一次联调没有暴露它，因为那时的上游走新协议腿，结果里本来就带着这个字段。已修复：转发结果在返回前补缺省值，上游给了就保留；新增测试对着手写的、不带缓存字段的上游（夹具的 `Silent` 行为，为此补齐了应答）检查五种结果的线上取值。
+
+**没有验证到的。** 这个密钥在 MiniMax 侧返回 `1008-insufficient balance`，直连 stdio 也是同样的结果，所以两个工具的实际功能没有验证到，只验证到经 mt 和直连的结果一致。
+
 ## 附：SDK v1.9.1 里的依据
 
 设计依赖的 SDK 行为，路径相对模块根目录，行号对应 v1.9.1：
@@ -555,3 +574,4 @@ Inspector CLI 的 `--protocol-era` 默认是 `legacy`：不加这个参数，它
 - `mcp/transport.go:296-345`：向上的调用只在收到响应、读循环停止或调用方 ctx 取消时退役；调用方 ctx 取消时 SDK 自己补发 `notifications/cancelled`。
 - `mcp/streamable.go:646-649`：SDK 应答 DELETE 的方式是同步调用 `ServerSession.Close`，也就是排空在途处理函数；`mcp/streamable.go:91-125`：会话空闲计时在 POST 进行期间暂停。
 - `mcp/server.go:2203-2330`：`ServerSession.handle` 在 `handleReceive`（中间件链）之前执行自己的方法门，不带现代 `_meta` 的 `server/discover` 在这里以 -32601 被拒绝，到不了中间件。
+- `mcp/protocol.go:1256-1292`、`mcp/server.go:1178-1183`：`Cacheable` 的 `ttlMs` 和 `cacheScope` 没有 `omitempty`，总是上线；`cacheScope` 缺省为 `public`，由 `normalize` 填上，而它只经 `resolveCacheable` 在 SDK 自己的列表处理器里被调用，从中间件返回的结果不经过。
