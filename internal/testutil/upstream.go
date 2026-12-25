@@ -490,6 +490,16 @@ func serveSilent() error {
 	}
 }
 
+// silentList answers a list method the way a server written against another
+// SDK does: one item under key, and none of the cache fields.
+func silentList(id any, key string, item map[string]any) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  map[string]any{key: []map[string]any{item}},
+	}
+}
+
 func silentResponse(method string, params, id any) map[string]any {
 	switch method {
 	case "initialize":
@@ -522,6 +532,21 @@ func silentResponse(method string, params, id any) map[string]any {
 			"id":      id,
 			"result": map[string]any{
 				"content": []map[string]any{{"type": "text", "text": "silent echo"}},
+			},
+		}
+	case "prompts/list":
+		return silentList(id, "prompts", map[string]any{"name": "greet"})
+	case "resources/list":
+		return silentList(id, "resources", map[string]any{"uri": "silent://doc", "name": "doc", "mimeType": "text/plain"})
+	case "resources/templates/list":
+		return silentList(id, "resourceTemplates", map[string]any{"uriTemplate": "silent://users/{id}", "name": "user", "mimeType": "text/plain"})
+	case "resources/read":
+		uri, _ := params.(map[string]any)["uri"].(string)
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result": map[string]any{
+				"contents": []map[string]any{{"uri": uri, "mimeType": "text/plain", "text": "silent doc"}},
 			},
 		}
 	case "ping":

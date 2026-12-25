@@ -289,18 +289,83 @@ func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch method {
 		case methodInitialize:
 			return l.initialize(ctx, next, req)
-		case methodDiscover:
-			return l.discover(ctx, next, req)
 		case methodPing:
 			return l.forwardPing(ctx, next, req)
 		case methodSetLoggingLevel:
 			return l.forwardSetLoggingLevel(ctx, next, req)
-		case methodListTools, methodCallTool, methodListPrompts, methodGetPrompt,
+		case methodDiscover, methodListTools, methodCallTool, methodListPrompts, methodGetPrompt,
 			methodListResources, methodListResourceTemplates, methodReadResource, methodComplete:
-			return l.forward(ctx, next, method, req)
+			// A result returned from here skips the SDK's own handlers, so
+			// what they would have filled in has to be done here.
+			res, err := l.relay(ctx, next, method, req)
+			return withDefaultCacheScope(res), err
 		}
 		return next(ctx, method, req)
 	}
+}
+
+// relay forwards one request to the upstream, asking the proxy itself only
+// where there is nothing to ask: server/discover with no modern upstream.
+func (l *link) relay(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
+	if method == methodDiscover {
+		return l.discover(ctx, next, req)
+	}
+	return l.forward(ctx, next, method, req)
+}
+
+// defaultCacheScope is what the protocol takes an absent cache scope to
+// mean. The field is required on the wire, so an absent one is sent as this.
+const defaultCacheScope = "public"
+
+// withDefaultCacheScope returns res carrying the protocol default where the
+// upstream left the cache scope out, as one written against another SDK
+// does. The SDK's own handlers do this before they answer; a result returned
+// from the middleware skips them, and the empty value would reach a modern
+// client, which rejects it. A scope the upstream set is kept, and so is the
+// result it came on.
+//
+// A result that needs the default is copied, never edited: on a modern
+// upstream leg the SDK client hands one cached list result to every request.
+func withDefaultCacheScope(res mcp.Result) mcp.Result {
+	switch r := res.(type) {
+	case *mcp.DiscoverResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	case *mcp.ListToolsResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	case *mcp.ListPromptsResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	case *mcp.ListResourcesResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	case *mcp.ListResourceTemplatesResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	case *mcp.ReadResourceResult:
+		if r != nil && r.CacheScope == "" {
+			c := *r
+			c.CacheScope = defaultCacheScope
+			return &c
+		}
+	}
+	return res
 }
 
 // adopt binds the link to its downstream session and starts watching it, so
