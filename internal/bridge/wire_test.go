@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,13 +89,13 @@ func TestStateless_ForwardedResultsCarryAWireValidCacheScope(t *testing.T) {
 	}
 }
 
-// TestWithDefaultCacheScope pins the half of the rule no upstream of the
+// TestOwnRelayedResult pins the half of the rule no upstream of the
 // fixture can show yet: a cache scope the upstream set is kept, TTL
 // included, and so is the result it came on; a result without cache fields,
 // or none at all, comes back as it went in. A result whose scope was left
 // out must not be edited where it stands: on a modern upstream leg the SDK
 // client hands one cached list result to every request.
-func TestWithDefaultCacheScope(t *testing.T) {
+func TestOwnRelayedResult(t *testing.T) {
 	set := &mcp.ListToolsResult{}
 	set.TTLMs, set.CacheScope = 5000, "private"
 	for _, tc := range []struct {
@@ -113,7 +114,7 @@ func TestWithDefaultCacheScope(t *testing.T) {
 		{"absent", nil, ""},
 		{"typed nil", (*mcp.ListToolsResult)(nil), ""},
 	} {
-		got := withDefaultCacheScope(tc.res)
+		got := ownRelayedResult(tc.res)
 		in, cacheable := tc.res.(mcp.CacheableResult)
 		if !cacheable || reflect.ValueOf(tc.res).IsNil() {
 			if got != tc.res {
@@ -127,11 +128,33 @@ func TestWithDefaultCacheScope(t *testing.T) {
 		if tc.want == "public" && in.GetCacheScope() != "" {
 			t.Errorf("%s: the upstream's result was edited, cacheScope = %q", tc.name, in.GetCacheScope())
 		}
-		if tc.want != "public" && got != tc.res {
-			t.Errorf("%s: a result that needed nothing came back as another object", tc.name)
+		if tc.want == "private" && in.GetCacheScope() != "private" {
+			t.Errorf("%s: the upstream's scope was changed to %q", tc.name, in.GetCacheScope())
 		}
 	}
 	if set.TTLMs != 5000 {
 		t.Errorf("ttlMs = %d, want the upstream's 5000 kept", set.TTLMs)
+	}
+}
+
+// TestOwnRelayedResultGivesEachRequestItsOwnResult: the SDK still
+// writes to a result after the middleware returns it, and on a modern
+// upstream leg the upstream's result is one cached object shared by every
+// request. So the result handed downstream must be this request's own even
+// when its cache scope needed nothing. The count makes it fail on any run;
+// the race detector is what sees the sharing itself.
+func TestOwnRelayedResultGivesEachRequestItsOwnResult(t *testing.T) {
+	shared := &mcp.ListToolsResult{}
+	shared.CacheScope = "private"
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			got := ownRelayedResult(shared).(*mcp.ListToolsResult)
+			got.TTLMs++ // stands in for the SDK's own write after the middleware
+		})
+	}
+	wg.Wait()
+	if shared.TTLMs != 0 {
+		t.Errorf("the upstream's result was written through: ttlMs = %d, want 0", shared.TTLMs)
 	}
 }

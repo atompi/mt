@@ -298,7 +298,7 @@ func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			// A result returned from here skips the SDK's own handlers, so
 			// what they would have filled in has to be done here.
 			res, err := l.relay(ctx, next, method, req)
-			return withDefaultCacheScope(res), err
+			return ownRelayedResult(res), err
 		}
 		return next(ctx, method, req)
 	}
@@ -317,55 +317,70 @@ func (l *link) relay(ctx context.Context, next mcp.MethodHandler, method string,
 // mean. The field is required on the wire, so an absent one is sent as this.
 const defaultCacheScope = "public"
 
-// withDefaultCacheScope returns res carrying the protocol default where the
-// upstream left the cache scope out, as one written against another SDK
+// ownRelayedResult returns this request's own copy of a relayed result that
+// carries the protocol's cache fields, with the default cache scope filled
+// in where the upstream left it out, as one written against another SDK
 // does. The SDK's own handlers do this before they answer; a result returned
 // from the middleware skips them, and the empty value would reach a modern
-// client, which rejects it. A scope the upstream set is kept, and so is the
-// result it came on.
+// client, which rejects it. A scope the upstream set is kept.
 //
-// A result that needs the default is copied, never edited: on a modern
-// upstream leg the SDK client hands one cached list result to every request.
-func withDefaultCacheScope(res mcp.Result) mcp.Result {
+// The copy is made whether or not the scope needed filling in. On a modern
+// upstream leg that set a TTL, the SDK client hands one cached result to
+// every request, and the SDK writes to a result after the middleware returns
+// it, so the upstream's object must not be the one that goes on. A result of
+// any other type, or none, is returned as it is.
+func ownRelayedResult(res mcp.Result) mcp.Result {
 	switch r := res.(type) {
 	case *mcp.DiscoverResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	case *mcp.ListToolsResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	case *mcp.ListPromptsResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	case *mcp.ListResourcesResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	case *mcp.ListResourceTemplatesResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	case *mcp.ReadResourceResult:
-		if r != nil && r.CacheScope == "" {
-			c := *r
-			c.CacheScope = defaultCacheScope
-			return &c
+		if r == nil {
+			break
 		}
+		c := *r
+		defaultCacheScopeIfUnset(&c.Cacheable)
+		return &c
 	}
 	return res
+}
+
+func defaultCacheScopeIfUnset(c *mcp.Cacheable) {
+	if c.CacheScope == "" {
+		c.CacheScope = defaultCacheScope
+	}
 }
 
 // adopt binds the link to its downstream session and starts watching it, so
