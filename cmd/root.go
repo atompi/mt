@@ -166,7 +166,7 @@ func run(ctx context.Context, in invocation, stdout, stderr io.Writer) int {
 		background = in.daemon
 	}
 	if background {
-		return startInBackground(in, cfg, stdout, stderr)
+		return startInBackground(ctx, in, cfg, stdout, stderr)
 	}
 	if err := bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger}); err != nil {
 		return fail(stderr, err)
@@ -182,7 +182,8 @@ func fail(stderr io.Writer, err error) int {
 
 // startInBackground runs the parent's side of daemon mode: it makes sure no
 // daemon is running under the pid file, then starts one and reports its pid.
-func startInBackground(in invocation, cfg config.Root, stdout, stderr io.Writer) int {
+// ctx ending while it waits for the daemon ends the wait, not the daemon.
+func startInBackground(ctx context.Context, in invocation, cfg config.Root, stdout, stderr io.Writer) int {
 	running, pid, err := daemonStatus(cfg.PidFilePath())
 	if err != nil {
 		return fail(stderr, err)
@@ -197,7 +198,7 @@ func startInBackground(in invocation, cfg config.Root, stdout, stderr io.Writer)
 			return fail(stderr, err)
 		}
 	}
-	pid, err = startDaemon(in.config, in.debug, cfg.Log.File)
+	pid, err = startDaemon(ctx, in.config, in.debug, cfg.Log.File)
 	if err != nil {
 		return fail(stderr, err)
 	}

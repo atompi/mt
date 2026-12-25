@@ -2,12 +2,15 @@
 
 package cmd
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 // Daemon mode is Linux and macOS only: every step of it fails the one way,
 // which run reports before any daemon starts.
 
-func startDaemon(configPath string, debug bool, logFile string) (int, error) {
+func startDaemon(ctx context.Context, configPath string, debug bool, logFile string) (int, error) {
 	return 0, errDaemonUnsupported
 }
 

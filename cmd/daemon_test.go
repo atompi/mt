@@ -294,6 +294,54 @@ func TestDaemon_KeepsTheWorkingDirectoryForUpstreams(t *testing.T) {
 	}
 }
 
+// A Ctrl+C while mt -d waits for the daemon's report must end the wait at
+// once, and must not take the daemon down with it: the child carries on
+// starting and is stopped through its pid file like any other daemon.
+func TestStartDaemon_InterruptedWaitLeavesTheDaemonStarting(t *testing.T) {
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
+	cfg := c.load(t)
+	pidFile := cfg.PidFilePath()
+	var pid int
+	t.Cleanup(func() {
+		if alive, _ := processAlive(pid); alive {
+			if err := terminate(pid); err != nil {
+				t.Errorf("terminate daemon %d: %v", pid, err)
+			}
+			waitDead(t, pid)
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pid, err := startDaemon(ctx, c.path, false, cfg.Log.File)
+	if pid != 0 || !errors.Is(err, errDaemonInterrupted) {
+		t.Errorf("startDaemon returned pid %d, err %v; want 0 and errDaemonInterrupted", pid, err)
+	}
+	// The daemon comes up on its own, and the pid file is where its pid shows.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		running, found, err := daemonStatus(pidFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if running {
+			pid = found
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the daemon never claimed the pid file")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	wantPIDFile(t, pidFile, pid)
+	waitUntilConnected(t, c.url()).Close()
+	if err := terminate(pid); err != nil {
+		t.Fatal(err)
+	}
+	waitDead(t, pid)
+	wantNoPIDFile(t, pidFile)
+	testutil.WaitLivePIDs(t, c.pidDir, 0)
+}
+
 func TestDaemon_ChildMarkerWithoutAPipeIsRefused(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	res := runMT(t, t.TempDir(), []string{daemonChildEnv + "=1"}, "--config", c.path)

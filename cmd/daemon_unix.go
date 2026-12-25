@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,10 +21,11 @@ const reportFd = 3
 // startDaemon starts mt again as the daemon: the same executable with the
 // same configuration, in a session of its own with its standard streams on
 // /dev/null, so that it outlives the terminal. The child reports once on a
-// pipe, which startDaemon reads to the end: it returns the pid an ok report
-// names, or the child's error. logFile is where the child's log is, for the
-// error when the child never reported.
-func startDaemon(configPath string, debug bool, logFile string) (pid int, err error) {
+// pipe: startDaemon returns the pid an ok report names, or the child's error,
+// or errDaemonInterrupted when ctx ends before the report, in which case the
+// child is left to finish starting on its own. logFile is where the child's
+// log is, for the error when the child never reported.
+func startDaemon(ctx context.Context, configPath string, debug bool, logFile string) (pid int, err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, err
@@ -53,18 +55,34 @@ func startDaemon(configPath string, debug bool, logFile string) (pid int, err er
 	// The child's copy of the write end is its own now; the parent's must go
 	// or the read below would never see the pipe close.
 	w.Close()
-	// A read error leaves whatever came through, which the report is judged
-	// on all the same.
-	report, _ := io.ReadAll(r)
-	pid, err = parseDaemonReport(string(report), logFile)
-	if err != nil {
-		_ = cmd.Wait()
-		return 0, err
-	}
+	// The read has its own goroutine because nothing else can interrupt it: a
+	// Ctrl+C is to end the wait below, not to wait out the child's bind. A
+	// read error leaves whatever came through, which the report is judged on
+	// all the same.
+	report := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		report <- data
+	}()
 	// A parent that exits now, as mt -d does, hands the daemon to the system;
 	// one that stays, a test say, reaps the daemon here once it is gone.
-	go func() { _ = cmd.Wait() }()
-	return pid, nil
+	reap := func() { go func() { _ = cmd.Wait() }() }
+	select {
+	case data := <-report:
+		pid, err = parseDaemonReport(string(data), logFile)
+		if err != nil {
+			_ = cmd.Wait()
+			return 0, err
+		}
+		reap()
+		return pid, nil
+	case <-ctx.Done():
+		// The child is neither signalled nor waited for: it carries on
+		// starting, and this end of the pipe closes on the way out, so its
+		// later report fails harmlessly.
+		reap()
+		return 0, errDaemonInterrupted
+	}
 }
 
 // daemonReport is the daemon child's end of the pipe to its parent. A process

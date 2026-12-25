@@ -19,6 +19,8 @@ const daemonChildEnv = "MT_DAEMON_CHILD"
 
 var errDaemonUnsupported = errors.New("daemon mode is only supported on Linux and macOS")
 
+var errDaemonInterrupted = errors.New("interrupted while mt was starting in the background; it keeps starting, so ask it with mt --status")
+
 // stopWait is how long stopDaemon gives a daemon to go down after its
 // SIGTERM. It is a variable so a test can shorten it.
 var stopWait = 25 * time.Second
