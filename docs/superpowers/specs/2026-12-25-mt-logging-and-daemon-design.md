@@ -158,7 +158,7 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
    - 管道关闭了却没有消息：在 stderr 报 `mt exited before it was ready; see <日志文件>`，退出码 1。
 5. 父进程退出。子进程由系统接管，不会留下僵尸进程。
 
-等待子进程汇报不设超时：子进程就绪之前只做读配置、写 pid 文件和绑定端口，没有会阻塞的步骤。父进程在等待期间被终止（比如按了 Ctrl+C），子进程不受影响，会继续启动，之后可以用 `--stop` 停掉。
+等待子进程汇报不设超时：子进程就绪之前只做读配置、写 pid 文件和绑定端口，没有会阻塞的步骤。父进程在等待期间被打断（Ctrl+C 或 SIGTERM）就不再等：在 stderr 报 `interrupted while mt was starting in the background; it keeps starting, so ask it with mt --status`，退出码 1。子进程不受影响，会继续启动，之后可以用 `--status` 查到它、用 `--stop` 停掉。
 
 **子进程**：
 
@@ -185,8 +185,10 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
 
 1. 没在运行：打印 `mt is not running`，退出码 0。
 2. 在运行：发 SIGTERM，然后每 100 毫秒探测一次，最多等 25 秒。关闭流程自身的上限是 20 秒。
-3. 进程退出：打印 `stopped (pid <N>)`，退出码 0。
+3. 进程退出，或者 pid 文件已经不在：打印 `stopped (pid <N>)`，退出码 0。
 4. 超时：在 stderr 报错，退出码 1。不改发 SIGKILL，那样会留下上游进程。
+
+**pid 文件不在了也算停下**：守护进程走完关闭流程才删 pid 文件，所以每次探测发现文件不在时，`--stop` 就打印 `stopped (pid <N>)`，不再等剩下的时间，哪怕进程还响应信号 0。这是为没人回收孤儿进程的系统准备的，比如容器的 pid 1 是 `sleep infinity` 或某个 Node、Python 进程：`mt -d` 一汇报就退出，守护进程归它所有，退出后没人 `wait`，就一直以僵尸状态留着，`kill(pid, 0)` 一直成功。
 
 **`--status`**：在运行时打印 `running (pid <N>)`，退出码 0；否则打印 `not running`，退出码 3。
 
@@ -198,6 +200,7 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
 | 配置错误、日志文件创建失败、绑定端口失败 | 1 |
 | `mt -d` 启动成功 | 0 |
 | `mt -d` 启动失败，或已在运行 | 1 |
+| `mt -d` 等待子进程汇报时被 Ctrl+C 或 SIGTERM 打断 | 1 |
 | `--status`：在运行 | 0 |
 | `--status`：没在运行 | 3 |
 | `--stop`：已停止，或本来就没在运行 | 0 |
@@ -233,6 +236,7 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
 - 一个日志文件只供一个进程使用。
 - 进程号可能被别的进程复用。`--stop` 只凭 pid 文件判断，复用时会把 SIGTERM 发给那个不相干的进程。pid 文件在每次启动和停止时都会核对进程是否活着，所以只在“进程意外退出、pid 文件还在、进程号恰好被复用”时发生。
 - pid 文件被删之后，只能用 `kill` 手动停止。
+- 在没人回收孤儿进程的系统上（见 5.7），守护进程崩溃后它的僵尸进程和 pid 文件会一起留下：`--status` 报告在运行，`mt -d` 拒绝启动，直到有人手动删掉 pid 文件。正常停止的守护进程不受影响。
 - 没有崩溃后自动重启。需要的话用 systemd。
 
 ## 8. 留给实施者的决定
@@ -299,6 +303,8 @@ time=… level=WARN msg="upstream stderr" component=bridge bridge=<name> text=<�
 - 守护进程在终端关闭后继续运行：只在代码里确认了忽略 SIGHUP，没有真的关终端。
 - 子进程没汇报就退出时的 `mt exited before it was ready`、控制参数冲突的报错、不支持的平台：没有制造这些情况。
 - Windows 构建：没有在 Windows 上构建或运行。
+
+**终审修复。** 对整个分支的评审找到两处重要问题，已修复。一是 `--stop` 对一个已经干净停下的守护进程报超时：它只看进程是否还响应信号 0，而在没人回收孤儿进程的系统上，退出后的守护进程一直以僵尸状态响应；现在 pid 文件不在了也算停下（5.7），崩溃留下的 pid 文件记入已知限制（第 7 节）。二是 `mt -d` 等待子进程汇报期间 Ctrl+C 没有反应：读管道的 `io.ReadAll` 无法打断，而 `signal.NotifyContext` 又拦住了信号；现在读取与命令的 ctx 一起等待，被打断时报错、退出码 1，子进程照常启动（5.6、5.8）。另有一处小问题：上游 stderr 的缩进被 `TrimSpace` 抹平了，现在只去掉行尾空白。此外补了几处缺测试的路径，修正了两份 README 和主设计里的几处措辞。细节见提交历史。
 
 ## 附：依据
 

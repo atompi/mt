@@ -89,7 +89,7 @@ Logging and the background mode each take one section, and both can be left out:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `log.file` | `logs/mt.log` | The log file. A relative path is relative to the working directory mt is started from. |
-| `log.level` | `info` | One of `debug`, `info`, `warn`, `error`, in any case. |
+| `log.level` | `info` | One of `debug`, `info`, `warn`, `error`, case-insensitive. |
 | `log.max_size` | `100` | The size in MB at which the file is rotated. Must be at least 1. |
 | `log.max_backups` | `30` | How many rotated files to keep. `0` keeps them all. |
 
@@ -204,7 +204,7 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 
 ## Logging
 
-- Logs are `slog` text. Outside daemon mode mt writes both the log file and stderr, and both get the same records; a daemon started with `-d` writes the file alone.
+- Logs are `slog` text. Outside daemon mode mt writes both the log file and stderr, and both get the same records; a daemon writes the file alone.
 - The default file is `logs/mt.log`; a relative path is relative to the working directory mt is started from. A missing directory is created. A new file is mode 0600; an existing file keeps its contents and permissions.
 - The level comes from `log.level`, `info` by default. `--debug` is the same as `log.level: debug` and wins over the configuration.
 - At Info: bridges starting, upstream processes starting and exiting (with the pid and the reason), and failed authentication. Each non-empty line of the upstream's own stderr is logged as a WARN carrying the bridge's name.
@@ -216,11 +216,11 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 ## Running in the background
 
 - `bin/mt -d` runs mt in the background: it takes no terminal and survives the terminal going away. `server.daemon: true` does the same; when `-d` or `--daemon` is on the command line, the command line wins, and `--daemon=false` overrides a `true` in the configuration.
-- On success the command returns at once and prints one line, `mt started in the background (pid N), logs: logs/mt.log`, with exit code 0. A configuration error, a log file that cannot be created or a port in use is reported on the terminal, exit code 1, leaving no process and no pid file behind.
+- On success the command returns at once and prints one line, `mt started in the background (pid N), logs: logs/mt.log`, with exit code 0. A configuration error, a log file that cannot be created or a port in use is reported on the terminal, exit code 1, leaving no process and no pid file behind. Pressing Ctrl+C while `mt -d` waits prints `Error: interrupted while mt was starting in the background; it keeps starting, so ask it with mt --status` and exits with code 1; the daemon is not affected and keeps starting.
 - `bin/mt --status` prints `running (pid N)` with exit code 0 while mt runs, and `not running` with exit code 3 otherwise.
 - `bin/mt --stop` sends SIGTERM to a running mt and prints `stopped (pid N)` once it is gone, exit code 0; when nothing runs it prints `mt is not running`, exit code 0. It waits at most 25 seconds; a timeout is an error with exit code 1. It never sends SIGKILL, which would leave the upstream processes behind. `--stop`, `--status` and `-d` cannot be combined.
 - Both commands find the process through the pid file. It is created and removed in daemon mode only; `server.pid_file` decides where, by default beside the log file: `logs/mt.log` goes with `logs/mt.pid`. Once the pid file is gone, only `kill` can stop mt.
-- Daemon mode, `--stop` and `--status` are for Linux and macOS only; elsewhere mt fails with `daemon mode is only supported on Linux and macOS`. For a long-running installation prefer a service manager such as systemd; mt does not restart itself after a crash.
+- Daemon mode is for Linux and macOS only; elsewhere `-d` fails with `daemon mode is only supported on Linux and macOS`. `--stop` and `--status` answer `mt is not running` and `not running` as usual where there is no pid file, and fail with the same error only where there is one. For a long-running installation prefer a service manager such as systemd; mt does not restart itself after a crash.
 - In the foreground, Ctrl+C and SIGTERM behave as before: every session and upstream process is closed, then mt exits with code 0. The daemon ignores SIGHUP and runs the same shutdown on SIGTERM.
 
 ## Known limitations
@@ -236,6 +236,7 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - One log file serves one mt process.
 - A pid may be reused by another process. `--stop` goes by the pid file alone, so on a reuse it sends SIGTERM to that unrelated process. This takes a process that died unexpectedly, its pid file still there and the pid reused in between, all at once.
 - Once the pid file is gone, only `kill` can stop mt.
+- On a system that does not reap orphans, such as a container whose pid 1 is `sleep infinity`, a daemon that crashes stays as a zombie beside its pid file: `--status` reports it running and `mt -d` refuses to start until the pid file is removed by hand. A daemon that is stopped normally is not affected.
 - There is no restart after a crash; use systemd for that.
 
 The complete list for the bridges is section 7 of the [design document](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md), which is written in Chinese; the one for logging and the background mode is section 7 of the [design document for file logging and daemon mode](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md).

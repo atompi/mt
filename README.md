@@ -204,7 +204,7 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 
 ## 日志
 
-- 日志是 `slog` 的文本格式。非守护模式同时写日志文件和 stderr，两处得到同一条记录；用 `-d` 启动的守护进程只写文件。
+- 日志是 `slog` 的文本格式。非守护模式同时写日志文件和 stderr，两处得到同一条记录；守护进程只写文件。
 - 默认文件是 `logs/mt.log`，相对路径相对于启动时的工作目录。目录不存在就创建；新建的文件权限 0600，已有的文件内容和权限不动。
 - 级别由 `log.level` 决定，默认 `info`。`--debug` 等同于 `log.level: debug`，优先于配置。
 - Info 级别记录：桥启动、上游进程启动和退出（带 pid 和原因）、鉴权失败。上游自己的 stderr 每个非空行记成一条 WARN，带桥名。
@@ -216,11 +216,11 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 ## 后台运行
 
 - `bin/mt -d` 让 mt 在后台运行：不占终端，关掉终端也不受影响。`server.daemon: true` 效果相同；命令行上给了 `-d` 或 `--daemon` 就以命令行为准，`--daemon=false` 可以盖过配置里的 `true`。
-- 启动成功时命令立即返回，打印一行 `mt started in the background (pid N), logs: logs/mt.log`，退出码 0。配置错误、日志文件创建失败、端口被占都直接报在终端上，退出码 1，不留进程和 pid 文件。
+- 启动成功时命令立即返回，打印一行 `mt started in the background (pid N), logs: logs/mt.log`，退出码 0。配置错误、日志文件创建失败、端口被占都直接报在终端上，退出码 1，不留进程和 pid 文件。`mt -d` 等待期间按 Ctrl+C，终端上出现 `Error: interrupted while mt was starting in the background; it keeps starting, so ask it with mt --status`，退出码 1；守护进程不受影响，会继续启动。
 - `bin/mt --status`：在运行时打印 `running (pid N)`，退出码 0；否则打印 `not running`，退出码 3。
 - `bin/mt --stop`：在运行时发 SIGTERM，等它退出后打印 `stopped (pid N)`，退出码 0；本来就没在运行时打印 `mt is not running`，退出码 0。最多等 25 秒，超时报错，退出码 1。从不发 SIGKILL，那会留下上游进程。`--stop`、`--status` 和 `-d` 不能同时给。
 - 这两个命令靠 pid 文件找到进程。pid 文件只在守护模式下创建和删除，位置由 `server.pid_file` 决定，默认在日志文件旁边：`logs/mt.log` 对应 `logs/mt.pid`。pid 文件被删之后，只能用 `kill` 手动停止。
-- 守护模式、`--stop` 和 `--status` 只支持 Linux 和 macOS，别的系统上报错 `daemon mode is only supported on Linux and macOS`。长期运行建议交给 systemd 这类服务管理器，mt 自己不会在崩溃后重启。
+- 守护模式只支持 Linux 和 macOS，别的系统上 `-d` 报错 `daemon mode is only supported on Linux and macOS`。`--stop` 和 `--status` 在没有 pid 文件时照常回答没在运行，有 pid 文件时才报同样的错。长期运行建议交给 systemd 这类服务管理器，mt 自己不会在崩溃后重启。
 - 前台运行时 Ctrl+C 和 SIGTERM 的行为不变：关闭所有会话和上游进程，然后 mt 以退出码 0 退出。守护进程忽略 SIGHUP，收到 SIGTERM 时走同样的关闭流程。
 
 ## 已知限制
@@ -236,6 +236,7 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - 一个日志文件只供一个 mt 进程使用。
 - 进程号可能被别的进程复用。`--stop` 只凭 pid 文件判断，复用时会把 SIGTERM 发给那个不相干的进程。这只在“进程意外退出、pid 文件还在、进程号恰好被复用”时发生。
 - pid 文件被删之后，只能用 `kill` 手动停止。
+- 在没人回收孤儿进程的系统上（比如容器的 pid 1 是 `sleep infinity`），崩溃的守护进程会留下僵尸进程和 pid 文件：`--status` 报告在运行，`mt -d` 拒绝启动，要手动删掉 pid 文件。正常停止的守护进程不受影响。
 - 没有崩溃后自动重启，需要的话用 systemd。
 
 桥的完整列表见[设计文档](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md)第 7 节，日志与后台运行的见[文件日志与守护进程设计](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md)第 7 节。
