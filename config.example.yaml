@@ -1,0 +1,37 @@
+# Example configuration for mt.
+#
+# Copy this file to ~/.mt.yaml, which mt reads when --config is not given, or
+# pass a copy with `mt --config <file>`. Replace both tokens before you start:
+# anyone who knows a bridge's token can use its upstream. Keep the copy
+# readable by you alone (chmod 600), or mt warns about it on every start.
+mcps:
+  # A stateful bridge, the default when `stateless` is left out. Each client
+  # session gets an upstream process of its own, which exits with the
+  # session. It serves clients that start with an `initialize` request.
+  - name: sequential-thinking
+    listen: 127.0.0.1:8080
+    token: change-me
+    stateless: false
+    cmd: npx
+    args:
+      - -y
+      # Quote a value that starts with @: YAML reserves that character.
+      - "@modelcontextprotocol/server-sequential-thinking"
+
+  # A stateless bridge. One upstream process serves every request, and a new
+  # one is started if it exits. It serves clients that speak protocol version
+  # 2026-07-28 and send no `initialize`. Set `stateless: false` instead if
+  # that is what your client sends.
+  - name: minimax
+    listen: 127.0.0.1:8081
+    token: change-me
+    stateless: true
+    cmd: uvx
+    args:
+      - minimax-coding-plan-mcp
+    # Each entry is one NAME: value pair. The upstream process runs with the
+    # environment mt itself has, plus these; the bridge's token is never part
+    # of it.
+    env:
+      - MINIMAX_API_KEY: replace-with-your-key
+      - MINIMAX_API_HOST: https://api.minimax.cn

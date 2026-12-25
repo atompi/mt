@@ -1,0 +1,23 @@
+# What `make build` writes: the binary and its copy of the example
+# configuration. Anything else kept there goes untracked too.
+/bin/
+
+# Binaries that `go test -c` writes, and the ones a build for Windows writes.
+*.test
+*.exe
+
+# Coverage profiles.
+*.out
+
+# A Go workspace file, should a tool create one.
+go.work
+go.work.sum
+
+# Local files that hold real tokens.
+.env
+/config.yaml
+/mt.yaml
+
+# Claude Code's local settings, and the worktrees it creates.
+.claude/settings.local.json
+.claude/worktrees/
