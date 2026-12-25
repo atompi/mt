@@ -111,9 +111,28 @@ func TestControl_ControlFlagsCannotBeCombined(t *testing.T) {
 func TestExecute_ReturnsTheExitCode(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	args := os.Args
-	t.Cleanup(func() { os.Args = args })
+	saved := os.Stdout
+	path := filepath.Join(t.TempDir(), "stdout")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Execute prints to the process's real stdout, which under go test is the
+	// test runner's: the answer it prints is asserted, not leaked as noise.
+	t.Cleanup(func() { os.Args = args; os.Stdout = saved })
 	os.Args = []string{"mt", "--status", "--config", c.path}
+	os.Stdout = f
 	if code := Execute(); code != 3 {
 		t.Errorf("Execute() = %d, want 3 for a daemon that is not running", code)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(written), "not running\n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
 	}
 }
