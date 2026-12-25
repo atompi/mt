@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/atompi/mt/internal/bridge"
+	"github.com/atompi/mt/internal/config"
 	"github.com/atompi/mt/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -29,12 +30,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func writeConfig(t *testing.T, behavior string, perm fs.FileMode) (path string, addr string) {
+type mtConfig struct{ path, addr, pidDir string }
+
+func (c mtConfig) url() string { return "http://" + c.addr + bridge.EndpointPath }
+
+func (c mtConfig) load(t *testing.T) config.Root {
 	t.Helper()
-	cmd, args, env := testutil.Command(behavior, t.TempDir())
+	cfg, err := config.Load(c.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func writeConfig(t *testing.T, behavior string, perm fs.FileMode, top string) mtConfig {
+	t.Helper()
+	pidDir := t.TempDir()
+	cmd, args, env := testutil.Command(behavior, pidDir)
 	_, port, _ := net.SplitHostPort(testutil.FreePort(t))
-	addr = "127.0.0.1:" + port
-	doc := fmt.Sprintf("mcps:\n- name: abc\n  listen: %s\n  token: secret\n  cmd: %s\n  args:\n", addr, cmd)
+	addr := "127.0.0.1:" + port
+	doc := top + fmt.Sprintf("mcps:\n- name: abc\n  listen: %s\n  token: secret\n  cmd: %s\n  args:\n", addr, cmd)
 	for _, a := range args {
 		doc += "  - " + a + "\n"
 	}
@@ -44,19 +59,27 @@ func writeConfig(t *testing.T, behavior string, perm fs.FileMode) (path string, 
 			doc += fmt.Sprintf("  - %s: %s\n", k, v)
 		}
 	}
-	path = filepath.Join(t.TempDir(), "mt.yaml")
+	path := filepath.Join(t.TempDir(), "mt.yaml")
 	if err := os.WriteFile(path, []byte(doc), perm); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(path, perm); err != nil {
 		t.Fatal(err)
 	}
-	return path, addr
+	return mtConfig{path: path, addr: addr, pidDir: pidDir}
+}
+
+// logTo is a log section writing to dir/mt.log. An empty level leaves it out.
+func logTo(dir, level string) string {
+	doc := fmt.Sprintf("log:\n  file: %s\n", filepath.Join(dir, "mt.log"))
+	if level != "" {
+		doc += "  level: " + level + "\n"
+	}
+	return doc
 }
 
 // syncBuffer is a bytes.Buffer whose writes and reads are serialized: run's
-// goroutine logs into it while the test polls its text, and the upstream's
-// prefixed stderr shares it with the bridge logger.
+// goroutine logs into it while the test polls its text.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -90,6 +113,20 @@ func waitUntilConnected(t *testing.T, url string) *mcp.ClientSession {
 	}
 }
 
+// runUntilStopped runs mt in the foreground until it serves c, then stops it.
+func runUntilStopped(t *testing.T, c mtConfig, debug bool, out io.Writer) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, c.path, debug, out) }()
+	waitUntilConnected(t, c.url()).Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+}
+
 func TestRun_MissingConfigFileIsAnError(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.yaml")
 	err := run(context.Background(), missing, false, io.Discard)
@@ -99,11 +136,11 @@ func TestRun_MissingConfigFileIsAnError(t *testing.T) {
 }
 
 func TestRun_ServesBridgesAndStopsWithContext(t *testing.T) {
-	path, addr := writeConfig(t, testutil.Legacy, 0o600)
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, path, false, io.Discard) }()
-	cs := waitUntilConnected(t, "http://"+addr+bridge.EndpointPath)
+	go func() { done <- run(ctx, c.path, false, io.Discard) }()
+	cs := waitUntilConnected(t, c.url())
 	if got := testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "cli"}); got != "hello cli" {
 		t.Errorf("echo = %q", got)
 	}
@@ -114,11 +151,11 @@ func TestRun_ServesBridgesAndStopsWithContext(t *testing.T) {
 }
 
 func TestRun_WarnsWhenOthersCanReadTheConfig(t *testing.T) {
-	path, _ := writeConfig(t, testutil.Legacy, 0o644)
+	c := writeConfig(t, testutil.Legacy, 0o644, logTo(t.TempDir(), ""))
 	out := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, path, false, out) }()
+	go func() { done <- run(ctx, c.path, false, out) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(out.String(), "level=WARN") {
 		if time.Now().After(deadline) {
@@ -131,12 +168,12 @@ func TestRun_WarnsWhenOthersCanReadTheConfig(t *testing.T) {
 }
 
 func TestRun_DebugFlagLogsRequests(t *testing.T) {
-	path, addr := writeConfig(t, testutil.Legacy, 0o600)
+	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	out := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, path, true, out) }()
-	cs := waitUntilConnected(t, "http://"+addr+bridge.EndpointPath)
+	go func() { done <- run(ctx, c.path, true, out) }()
+	cs := waitUntilConnected(t, c.url())
 	testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "sensitive-argument"})
 	cancel()
 	<-done
@@ -146,5 +183,69 @@ func TestRun_DebugFlagLogsRequests(t *testing.T) {
 	}
 	if strings.Contains(logged, "sensitive-argument") {
 		t.Errorf("tool arguments must never be logged:\n%s", logged)
+	}
+}
+
+func TestRun_LogsToTheFileAndToStderr(t *testing.T) {
+	dir := t.TempDir()
+	out := &syncBuffer{}
+	runUntilStopped(t, writeConfig(t, testutil.Legacy, 0o600, logTo(dir, "")), false, out)
+	logged, err := os.ReadFile(filepath.Join(dir, "mt.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"file": string(logged), "stderr": out.String()} {
+		if !strings.Contains(text, `msg="bridge listening"`) {
+			t.Errorf("the bridge's start is not logged to %s:\n%s", name, text)
+		}
+	}
+}
+
+func TestRun_LogsToLogsMtLogInTheWorkingDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	runUntilStopped(t, writeConfig(t, testutil.Legacy, 0o600, ""), false, io.Discard)
+	if _, err := os.Stat(filepath.Join("logs", "mt.log")); err != nil {
+		t.Errorf("logs/mt.log was not created: %v", err)
+	}
+}
+
+func TestRun_LevelComesFromTheConfigAndDebugOverridesIt(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		level      string
+		debug      bool
+		wantListed bool // whether "bridge listening", an Info record, is logged
+	}{
+		{"level warn hides Info", "warn", false, false},
+		{"debug beats level error", "error", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			runUntilStopped(t, writeConfig(t, testutil.Legacy, 0o600, logTo(dir, tt.level)), tt.debug, io.Discard)
+			logged, err := os.ReadFile(filepath.Join(dir, "mt.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(logged), `msg="bridge listening"`); got != tt.wantListed {
+				t.Errorf(`"bridge listening" logged = %v, want %v:\n%s`, got, tt.wantListed, logged)
+			}
+		})
+	}
+}
+
+func TestRun_LogFileThatCannotBeCreatedStopsBeforeServing(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(blocker, "logs", "mt.log")
+	c := writeConfig(t, testutil.Legacy, 0o600, fmt.Sprintf("log:\n  file: %s\n", logFile))
+	err := run(context.Background(), c.path, false, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "log file "+logFile) {
+		t.Fatalf("err = %v", err)
+	}
+	if conn, err := net.Dial("tcp", c.addr); err == nil {
+		conn.Close()
+		t.Error("the bridge is serving although its log file could not be created")
 	}
 }

@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -69,7 +68,7 @@ func init() {
 
 // run loads the configuration at cfgPath, defaulting to $HOME/.mt.yaml, and
 // serves one bridge per configured MCP server until ctx ends. debug turns the
-// request logs on. stderr carries the logs.
+// request logs on. stderr carries the logs beside the log file.
 func run(ctx context.Context, cfgPath string, debug bool, stderr io.Writer) error {
 	if cfgPath == "" {
 		home, err := os.UserHomeDir()
@@ -85,17 +84,17 @@ func run(ctx context.Context, cfgPath string, debug bool, stderr io.Writer) erro
 		}
 		return err
 	}
-	level := slog.LevelInfo
-	if debug {
-		level = slog.LevelDebug
-	}
-	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		logger.Warn("config file is readable by other users", "component", "cmd", "path", cfgPath, "perm", perm.String())
-	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
+	}
+	if err := openLogFile(cfg.Log.File); err != nil {
+		return fmt.Errorf("log file %s: %w", cfg.Log.File, err)
+	}
+	logger, closeLog := newLogger(cfg.Log, logLevel(cfg.Log.Level, debug), stderr)
+	defer closeLog()
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		logger.Warn("config file is readable by other users", "component", "cmd", "path", cfgPath, "perm", perm.String())
 	}
 	return bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger})
 }

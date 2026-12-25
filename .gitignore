@@ -2,6 +2,9 @@
 # configuration. Anything else kept there goes untracked too.
 /bin/
 
+# The default log directory: an mt started here writes into it.
+/logs/
+
 # Binaries that `go test -c` writes, and the ones a build for Windows writes.
 *.test
 *.exe
