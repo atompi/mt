@@ -21,8 +21,12 @@ THE SOFTWARE.
 */
 package main
 
-import "github.com/atompi/mt/cmd"
+import (
+	"os"
+
+	"github.com/atompi/mt/cmd"
+)
 
 func main() {
-	cmd.Execute()
+	os.Exit(cmd.Execute())
 }

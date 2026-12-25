@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,34 @@ func TestServe_BindsEveryBridgeBeforeServing(t *testing.T) {
 	if conn, err := net.Dial("tcp", free); err == nil {
 		conn.Close()
 		t.Error("bridge a is still listening after Serve failed")
+	}
+}
+
+func TestServe_ReadyRunsOnceEveryListenerIsBound(t *testing.T) {
+	a := fixtureBridge(t, "a", testutil.FreePort(t), testutil.Dual)
+	b := fixtureBridge(t, "b", testutil.FreePort(t), testutil.Dual)
+	var calls atomic.Int32
+	opts := quietOptions()
+	opts.Ready = func() {
+		calls.Add(1)
+		for _, listen := range []string{a.Listen, b.Listen} {
+			conn, err := net.Dial("tcp", listen)
+			if err != nil {
+				t.Errorf("bridge %s is not listening when Ready runs: %v", listen, err)
+				continue
+			}
+			conn.Close()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, []config.Bridge{a, b}, opts) }()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("Ready ran %d times, want once", got)
 	}
 }
 

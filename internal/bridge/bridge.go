@@ -37,6 +37,9 @@ type Options struct {
 	Logger         *slog.Logger
 	ConnectTimeout time.Duration
 	SessionTimeout time.Duration
+	// Ready runs once Serve has bound every address and before any bridge
+	// serves, which is when the daemon tells its parent it is up.
+	Ready func()
 }
 
 // Bridge exposes one stdio upstream over Streamable HTTP.
@@ -334,11 +337,12 @@ func (b *Bridge) endCallsOnDelete(next http.Handler) http.Handler {
 
 // Serve runs every configured bridge at once. It binds every address before
 // any bridge serves, so a failing bind is reported, naming its bridge, while
-// nothing is up yet, and the listeners already bound are released. The
-// bridges then serve together: ctx ending stops them all and Serve returns
-// nil, while a bridge whose server stops on its own with an error cancels the
-// rest through their context, and the first such error is returned once every
-// bridge has returned.
+// nothing is up yet, and the listeners already bound are released. Options'
+// Ready runs once at that point, every address bound and none serving yet.
+// The bridges then serve together: ctx ending stops them all and Serve
+// returns nil, while a bridge whose server stops on its own with an error
+// cancels the rest through their context, and the first such error is
+// returned once every bridge has returned.
 func Serve(ctx context.Context, cfgs []config.Bridge, opts *Options) error {
 	bridges := make([]*Bridge, 0, len(cfgs))
 	for _, cfg := range cfgs {
@@ -355,6 +359,9 @@ func Serve(ctx context.Context, cfgs []config.Bridge, opts *Options) error {
 			releaseListeners(bridges)
 			return err
 		}
+	}
+	if opts != nil && opts.Ready != nil {
+		opts.Ready()
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,12 +21,26 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// mtMainEnv marks a test binary that is to be mt itself rather than the test
+// runner, the way a user starts it.
+const mtMainEnv = "MT_TEST_MAIN"
+
 func TestMain(m *testing.M) {
 	if testutil.IsHelper() {
 		if err := testutil.RunHelper(); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	}
+	if os.Getenv(mtMainEnv) != "" || os.Getenv(daemonChildEnv) != "" {
+		// A daemon, or a foreground mt, that outlives its test after a crash
+		// or a timeout stops itself instead of staying on the machine. Commands
+		// that return on their own are gone long before this fires.
+		go func() {
+			time.Sleep(2 * time.Minute)
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		}()
+		os.Exit(Execute())
 	}
 	os.Exit(m.Run())
 }
@@ -118,35 +133,38 @@ func runUntilStopped(t *testing.T, c mtConfig, debug bool, out io.Writer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, c.path, debug, out) }()
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, invocation{config: c.path, debug: debug}, io.Discard, out) }()
 	waitUntilConnected(t, c.url()).Close()
 	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("run returned %v", err)
+	if code := <-done; code != 0 {
+		t.Fatalf("run returned %d, want 0", code)
 	}
 }
 
 func TestRun_MissingConfigFileIsAnError(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.yaml")
-	err := run(context.Background(), missing, false, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "missing.yaml") {
-		t.Fatalf("err = %v", err)
+	var errs bytes.Buffer
+	if code := run(context.Background(), invocation{config: missing}, io.Discard, &errs); code != 1 {
+		t.Errorf("run returned %d, want 1", code)
+	}
+	if logged := errs.String(); !strings.Contains(logged, missing) {
+		t.Errorf("stderr = %q, want the missing config file", logged)
 	}
 }
 
 func TestRun_ServesBridgesAndStopsWithContext(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, c.path, false, io.Discard) }()
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, invocation{config: c.path}, io.Discard, io.Discard) }()
 	cs := waitUntilConnected(t, c.url())
 	if got := testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "cli"}); got != "hello cli" {
 		t.Errorf("echo = %q", got)
 	}
 	cancel()
-	if err := <-done; err != nil {
-		t.Errorf("run returned %v", err)
+	if code := <-done; code != 0 {
+		t.Errorf("run returned %d, want 0", code)
 	}
 }
 
@@ -154,8 +172,8 @@ func TestRun_WarnsWhenOthersCanReadTheConfig(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o644, logTo(t.TempDir(), ""))
 	out := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, c.path, false, out) }()
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, invocation{config: c.path}, io.Discard, out) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(out.String(), "level=WARN") {
 		if time.Now().After(deadline) {
@@ -164,19 +182,23 @@ func TestRun_WarnsWhenOthersCanReadTheConfig(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	cancel()
-	<-done
+	if code := <-done; code != 0 {
+		t.Errorf("run returned %d, want 0", code)
+	}
 }
 
 func TestRun_DebugFlagLogsRequests(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	out := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, c.path, true, out) }()
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, invocation{config: c.path, debug: true}, io.Discard, out) }()
 	cs := waitUntilConnected(t, c.url())
 	testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "sensitive-argument"})
 	cancel()
-	<-done
+	if code := <-done; code != 0 {
+		t.Errorf("run returned %d, want 0", code)
+	}
 	logged := out.String()
 	if !strings.Contains(logged, "method=tools/call") || !strings.Contains(logged, "name=echo") {
 		t.Errorf("the request was not logged:\n%s", logged)
@@ -240,9 +262,12 @@ func TestRun_LogFileThatCannotBeCreatedStopsBeforeServing(t *testing.T) {
 	}
 	logFile := filepath.Join(blocker, "logs", "mt.log")
 	c := writeConfig(t, testutil.Legacy, 0o600, fmt.Sprintf("log:\n  file: %s\n", logFile))
-	err := run(context.Background(), c.path, false, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "log file "+logFile) {
-		t.Fatalf("err = %v", err)
+	var errs bytes.Buffer
+	if code := run(context.Background(), invocation{config: c.path}, io.Discard, &errs); code != 1 {
+		t.Errorf("run returned %d, want 1", code)
+	}
+	if logged := errs.String(); !strings.Contains(logged, "log file "+logFile) {
+		t.Errorf("stderr = %q, want the log file error", logged)
 	}
 	if conn, err := net.Dial("tcp", c.addr); err == nil {
 		conn.Close()

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -38,8 +39,10 @@ import (
 )
 
 var (
-	cfgFile string
-	debug   bool
+	cfgFile  string
+	debug    bool
+	daemon   bool
+	exitCode int
 )
 
 // rootCmd represents the base command when called without any subcommands.
@@ -47,54 +50,162 @@ var rootCmd = &cobra.Command{
 	Use:   "mt",
 	Short: "Expose local stdio MCP servers over Streamable HTTP",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return run(cmd.Context(), cfgFile, debug, os.Stderr)
+		exitCode = run(cmd.Context(), invocation{
+			config:      cfgFile,
+			debug:       debug,
+			daemon:      daemon,
+			daemonGiven: cmd.Flags().Changed("daemon"),
+		}, os.Stdout, os.Stderr)
+		return nil
 	},
 }
 
-// Execute adds all child commands to the root command and sets flags appropriately.
-// This is called by main.main(). It only needs to happen once to the rootCmd.
-func Execute() {
+// Execute runs mt and returns its exit code: run's, or 1 for a command line
+// cobra could not read, which cobra reports itself.
+func Execute() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := rootCmd.ExecuteContext(ctx); err != nil {
-		os.Exit(1)
+		return 1
 	}
+	return exitCode
 }
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file path (default is $HOME/.mt.yaml)")
 	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "log every request")
+	rootCmd.PersistentFlags().BoolVarP(&daemon, "daemon", "d", false, "run in the background")
 }
 
-// run loads the configuration at cfgPath, defaulting to $HOME/.mt.yaml, and
-// serves one bridge per configured MCP server until ctx ends. debug turns the
-// request logs on. stderr carries the logs beside the log file.
-func run(ctx context.Context, cfgPath string, debug bool, stderr io.Writer) error {
-	if cfgPath == "" {
+// invocation is one mt command as it was given: the config file, empty for
+// the default, and the flags. daemonGiven tells a --daemon on the command
+// line apart from the default, so that --daemon=false overrides
+// server.daemon.
+type invocation struct {
+	config string
+	debug  bool
+	// daemon is -d's value, daemonGiven whether it was given at all.
+	daemon, daemonGiven bool
+	stop, status        bool
+}
+
+// run is mt: it loads the configuration, opens the log file, and then serves
+// in the foreground, or starts the daemon that serves in the background when
+// asked to, unless it is that daemon itself. It returns the exit code and
+// reports every error itself, on stderr; stdout carries the one line mt -d
+// prints on success.
+func run(ctx context.Context, in invocation, stdout, stderr io.Writer) int {
+	if in.config == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return fmt.Errorf("resolve the config file: %w", err)
+			return fail(stderr, fmt.Errorf("resolve the config file: %w", err))
 		}
-		cfgPath = filepath.Join(home, ".mt.yaml")
+		in.config = filepath.Join(home, ".mt.yaml")
 	}
-	info, err := os.Stat(cfgPath)
+	info, err := os.Stat(in.config)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("config file not found: %s", cfgPath)
+			return fail(stderr, fmt.Errorf("config file not found: %s", in.config))
 		}
-		return err
+		return fail(stderr, err)
 	}
-	cfg, err := config.Load(cfgPath)
+	cfg, err := config.Load(in.config)
 	if err != nil {
-		return err
+		return fail(stderr, err)
 	}
 	if err := openLogFile(cfg.Log.File); err != nil {
-		return fmt.Errorf("log file %s: %w", cfg.Log.File, err)
+		return fail(stderr, fmt.Errorf("log file %s: %w", cfg.Log.File, err))
 	}
-	logger, closeLog := newLogger(cfg.Log, logLevel(cfg.Log.Level, debug), stderr)
+	level := logLevel(cfg.Log.Level, in.debug)
+	if _, child := os.LookupEnv(daemonChildEnv); child {
+		return serveDaemon(ctx, cfg, level, stderr)
+	}
+	logger, closeLog := newLogger(cfg.Log, level, stderr)
 	defer closeLog()
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		logger.Warn("config file is readable by other users", "component", "cmd", "path", cfgPath, "perm", perm.String())
+		logger.Warn("config file is readable by other users", "component", "cmd", "path", in.config, "perm", perm.String())
 	}
-	return bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger})
+	background := cfg.Server.Daemon
+	if in.daemonGiven {
+		background = in.daemon
+	}
+	if background {
+		return startInBackground(in, cfg, stdout, stderr)
+	}
+	if err := bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger}); err != nil {
+		return fail(stderr, err)
+	}
+	return 0
+}
+
+// fail reports err on stderr and returns the exit code of every failed start.
+func fail(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "Error: %v\n", err)
+	return 1
+}
+
+// startInBackground runs the parent's side of daemon mode: it makes sure no
+// daemon is running under the pid file, then starts one and reports its pid.
+func startInBackground(in invocation, cfg config.Root, stdout, stderr io.Writer) int {
+	running, pid, err := daemonStatus(cfg.PidFilePath())
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if running {
+		return fail(stderr, fmt.Errorf("mt is already running (pid %d)", pid))
+	}
+	// The pid file is left over from a daemon that died without cleaning up:
+	// the new one has to claim the file afresh.
+	if pid != 0 {
+		if err := os.Remove(cfg.PidFilePath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fail(stderr, err)
+		}
+	}
+	pid, err = startDaemon(in.config, in.debug, cfg.Log.File)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintf(stdout, "mt started in the background (pid %d), logs: %s\n", pid, cfg.Log.File)
+	return 0
+}
+
+// serveDaemon is the daemon child's side: it claims the pid file, logs to the
+// file alone, and serves, telling the parent through the pipe how it went.
+func serveDaemon(ctx context.Context, cfg config.Root, level slog.Level, stderr io.Writer) int {
+	// The upstream processes inherit the environment, and the marker in it
+	// would make each of them a daemon child too.
+	os.Unsetenv(daemonChildEnv)
+	ignoreHup()
+	pipe, err := daemonReport()
+	if err != nil {
+		return fail(stderr, err)
+	}
+	// The parent reads the pipe up to its close, so the first report ends it;
+	// an error after that is for the log alone.
+	reported := false
+	report := func(format string, args ...any) {
+		if reported {
+			return
+		}
+		reported = true
+		fmt.Fprintln(pipe, reportText(format, args...))
+		pipe.Close()
+	}
+	logger, closeLog := newLogger(cfg.Log, level, nil)
+	defer closeLog()
+	failed := func(err error) int {
+		logger.Error("mt stopped with an error", "component", "cmd", "err", err)
+		report("error %v", err)
+		return 1
+	}
+	pid := os.Getpid()
+	if err := claimPidFile(cfg.PidFilePath(), pid); err != nil {
+		return failed(err)
+	}
+	defer releasePidFile(cfg.PidFilePath(), pid)
+	err = bridge.Serve(ctx, cfg.MCPs, &bridge.Options{Logger: logger, Ready: func() { report("ok %d", pid) }})
+	if err != nil {
+		return failed(err)
+	}
+	return 0
 }
