@@ -178,7 +178,7 @@ mt 这边：
 
 ## 11. 联调记录（2026-12-26）
 
-真实二进制、真实 stdio 上游、真实 HTTP 客户端，按实施计划任务 6 的八个步骤跑一遍，看第 9 节第 12 条，以及第 5 条、第 8 条、第 9 条、第 10 条里真实客户端看得见的部分。全部在仓库外一个 `mktemp -d` 建的临时目录里进行：二进制、两份配置、日志文件、pid 文件都在其中，Inspector 的目录文件和客户端配置文件也指到那里；跑完后目录已删除。端口是启动前查到空闲的 33556，`listen` 绑在 `127.0.0.1`，机器是共享的。token 是占位值 `e2e-secret`。只按进程号停本次启动的进程，守护进程用 `--stop` 停。
+真实二进制、真实 stdio 上游、真实 HTTP 客户端，按实施计划任务 6 的八个步骤跑一遍，看第 9 节第 12 条，以及第 5 条、第 8 条、第 9 条，和第 10 条的前半条，关闭时上游退出、没有残留。全部在仓库外一个 `mktemp -d` 建的临时目录里进行：二进制、两份配置、日志文件、pid 文件都在其中，Inspector 的目录文件和客户端配置文件也指到那里；跑完后目录已删除。端口是启动前查到空闲的 33556，`listen` 绑在 `127.0.0.1`，机器是共享的。token 是占位值 `e2e-secret`。只按进程号停本次启动的进程，守护进程用 `--stop` 停。
 
 **软件与版本。**
 
@@ -200,7 +200,7 @@ mt 这边：
 5. curl 走旧协议的握手。`initialize` 得到 200，`text/event-stream`；应答头只有 `Cache-Control`、`Connection`、`Content-Type`、`X-Accel-Buffering`、`Date`、`Transfer-Encoding`，没有 `Mcp-Session-Id`；应答里 `serverInfo` 是上游的（`mcp-servers/everything`，`Everything Reference Server`，2.5.1），`protocolVersion` 是客户端请求的 `2025-11-25`。不带会话 id 的 `notifications/initialized` 得到 202，`tools/list` 得到 200，列出 23 个工具。带 `Mcp-Session-Id` 的 GET 和 DELETE 都是 405 `Method Not Allowed`；不带也是 405。
 6. 日志：此时共 5 行，`bridge listening` 1 条，`upstream stderr` 3 条（npm 的两行提示，上游自己的 `Starting default (STDIO) server...`），`upstream process started` 1 条，pid=3502753。以上所有客户端共用了一个上游进程。整个文件里搜不到 `e2e-secret`、`Bearer` 和 `hi`。`upstream process started` 记在上游连上的时候，所以上游启动期间写的 stderr 行排在它前面。
 7. `mt --stop`：约 109 毫秒后打印 `stopped (pid 3502251)`，退出码 0。之后 `mt --status` 打印 `not running`，退出码 3；pid 文件不在了；守护进程 3502251、上游 3502753 和它的整棵树（`npm exec` → `sh -c` → `node`，3502852 和 3502853）都已不在，`pgrep` 找不到任何带该配置路径的进程，33556 已释放。日志最后一条是 `upstream process exited pid=3502753 reason=closed`，共 6 行。
-8. 带 `stateless: true` 的旧配置：`mt --status --config <它>` 退出码 1，stderr 是 `Error: mcps[0] (everything): "stateless" is no longer a setting, every bridge serves both protocol generations without sessions; delete this line`，与 5.1 的那句逐字相同；没有创建日志文件和 pid 文件。`mt -d --config <它>` 同样以退出码 1 结束，不留进程。
+8. 带 `stateless: true` 的旧配置：`mt --status --config <它>` 退出码 1，stderr 是 `Error: mcps[0] (everything): "stateless" is no longer a setting, every bridge serves both protocol generations without sessions; delete this line`，与 5.1 的文案一致，只是桥名换成本次的；没有创建日志文件和 pid 文件。`mt -d --config <它>` 同样以退出码 1 结束，不留进程。
 
 **收尾检查。** `gofmt -l . && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...`：`gofmt` 和 `go vet` 没有输出。测试第一次跑时 `TestBridge_IdleConnectionsTimeOutButStreamsDoNot` 失败（`the idle connection was closed after 199.179599ms, before the 200ms timeout`），整套以失败结束；它单独跑 `-count=3` 通过，再跑一遍整套也全部通过。这个测试从客户端一侧量服务端关闭空闲连接的时刻，机器负载高时量到的值会比超时略短；这次联调没有改任何 Go 代码，与它无关。整套大约 55 秒，几乎全部在 `internal/bridge` 上。
 
@@ -211,6 +211,7 @@ mt 这边：
 
 **没有验证的。**
 
+- 第 10 条的后半条：上游退出之后，下一个请求重新启动它。这一条没有用真实二进制跑，由 `TestBridge_RestartsUpstreamAfterItExits` 覆盖。
 - `auto` 和 `modern` 只跑了 `tools/list`，工具调用只以 `legacy` 跑了 `echo`；也没有看 `auto` 最终协商的是哪一代。
 - 第 9 节的其余各条（订阅的报错、“需要输入”的报错、进度通知、断开取消、未鉴权的请求不启动上游）由自动化测试覆盖，这次没有用真实客户端重跑。
 - 只说旧协议的真实上游：第 10 节探路时用 SDK 客户端试过，这次没有用。

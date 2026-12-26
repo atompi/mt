@@ -28,7 +28,7 @@ run: build ## Build, then serve CONFIG; without it mt reads ~/.mt.yaml
 # The race detector needs cgo, and a Go installation may have it off by
 # default, so it is forced on for this target whatever the environment says.
 test: export CGO_ENABLED = 1
-test: ## Run every test with the race detector; about 90 seconds
+test: ## Run every test with the race detector; about a minute
 	$(GO) test -race -count=1 ./...
 
 fmt: ## Format the source

@@ -169,7 +169,7 @@ The Inspector's `--protocol-era` has three settings, `legacy`, `auto` and `moder
 curl, speaking the newer generation:
 
 ```bash
-curl -s http://127.0.0.1:8081/mcp \
+curl -s http://127.0.0.1:8080/mcp \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
