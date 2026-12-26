@@ -176,6 +176,45 @@ mt 这边：
 
 所以实施不必先停下来探路。这里验证过的客户端是 SDK 自带的和 Inspector，别的没有试过。
 
+## 11. 联调记录（2026-12-26）
+
+真实二进制、真实 stdio 上游、真实 HTTP 客户端，按实施计划任务 6 的八个步骤跑一遍，看第 9 节第 12 条，以及第 5 条、第 8 条、第 9 条、第 10 条里真实客户端看得见的部分。全部在仓库外一个 `mktemp -d` 建的临时目录里进行：二进制、两份配置、日志文件、pid 文件都在其中，Inspector 的目录文件和客户端配置文件也指到那里；跑完后目录已删除。端口是启动前查到空闲的 33556，`listen` 绑在 `127.0.0.1`，机器是共享的。token 是占位值 `e2e-secret`。只按进程号停本次启动的进程，守护进程用 `--stop` 停。
+
+**软件与版本。**
+
+| 角色 | 软件 | 版本 |
+| --- | --- | --- |
+| mt | 本仓库 `go build -o <临时目录>/mt .` | 5f9e70d。工作树里带着本次尚未提交的文档改动，代码与该提交相同 |
+| 上游 | `npx -y @modelcontextprotocol/server-everything` | 2.5.1（`initialize` 应答里 `serverInfo.version` 的值，名字是 `mcp-servers/everything`）。本机 npx 缓存里已有，这次没有下载 |
+| HTTP 客户端 | `npx -y @modelcontextprotocol/inspector --cli` | 2.20.0 |
+| HTTP 客户端 | curl 手造请求 | 8.24.0 |
+| 运行环境 | Go | 1.27.5 |
+| 运行环境 | node / npm | 26.15.0 / 12.2.3 |
+
+**步骤与结果。** 八个步骤全部符合预期，联调中没有发现缺陷，代码没有改动。
+
+1. 构建：`go build -o <临时目录>/mt .`。仓库里没有生成 `bin/`。
+2. 配置：一座桥 `everything`，上游是 `npx -y @modelcontextprotocol/server-everything`（包名以 `@` 开头，加了引号），token `e2e-secret`，`log.file` 指到临时目录，pid 文件随之落在它旁边。另一份旧配置只多一行 `stateless: true`，留给第 8 步。
+3. `mt -d`：约 13 毫秒返回，退出码 0，标准输出 `mt started in the background (pid 3502251), logs: <临时目录>/mt.log`。`mt --status`：`running (pid 3502251)`，退出码 0。`ss` 看到 33556 由该进程监听；它挂在 pid 1 下，自成一个进程会话（`setsid`），没有控制终端。日志文件和 pid 文件权限 0600。日志第一条是 `bridge listening`，不带 `stateless=`（第 9 节第 9 条）。
+4. Inspector 连同一座桥。`--protocol-era legacy` 的 `tools/list` 列出 23 个工具，约 3.2 秒，含首次启动上游的时间；`legacy` 的 `tools/call`（`echo`，`--tool-arg message=hi`）返回 `Echo: hi`，退出码 0；`auto` 和 `modern` 的 `tools/list` 各列出 23 个工具，退出码都是 0。四次运行里 npm 都把带 token 的命令行回显到了自己的 stderr。
+5. curl 走旧协议的握手。`initialize` 得到 200，`text/event-stream`；应答头只有 `Cache-Control`、`Connection`、`Content-Type`、`X-Accel-Buffering`、`Date`、`Transfer-Encoding`，没有 `Mcp-Session-Id`；应答里 `serverInfo` 是上游的（`mcp-servers/everything`，`Everything Reference Server`，2.5.1），`protocolVersion` 是客户端请求的 `2025-11-25`。不带会话 id 的 `notifications/initialized` 得到 202，`tools/list` 得到 200，列出 23 个工具。带 `Mcp-Session-Id` 的 GET 和 DELETE 都是 405 `Method Not Allowed`；不带也是 405。
+6. 日志：此时共 5 行，`bridge listening` 1 条，`upstream stderr` 3 条（npm 的两行提示，上游自己的 `Starting default (STDIO) server...`），`upstream process started` 1 条，pid=3502753。以上所有客户端共用了一个上游进程。整个文件里搜不到 `e2e-secret`、`Bearer` 和 `hi`。`upstream process started` 记在上游连上的时候，所以上游启动期间写的 stderr 行排在它前面。
+7. `mt --stop`：约 109 毫秒后打印 `stopped (pid 3502251)`，退出码 0。之后 `mt --status` 打印 `not running`，退出码 3；pid 文件不在了；守护进程 3502251、上游 3502753 和它的整棵树（`npm exec` → `sh -c` → `node`，3502852 和 3502853）都已不在，`pgrep` 找不到任何带该配置路径的进程，33556 已释放。日志最后一条是 `upstream process exited pid=3502753 reason=closed`，共 6 行。
+8. 带 `stateless: true` 的旧配置：`mt --status --config <它>` 退出码 1，stderr 是 `Error: mcps[0] (everything): "stateless" is no longer a setting, every bridge serves both protocol generations without sessions; delete this line`，与 5.1 的那句逐字相同；没有创建日志文件和 pid 文件。`mt -d --config <它>` 同样以退出码 1 结束，不留进程。
+
+**收尾检查。** `gofmt -l . && go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...`：`gofmt` 和 `go vet` 没有输出。测试第一次跑时 `TestBridge_IdleConnectionsTimeOutButStreamsDoNot` 失败（`the idle connection was closed after 199.179599ms, before the 200ms timeout`），整套以失败结束；它单独跑 `-count=3` 通过，再跑一遍整套也全部通过。这个测试从客户端一侧量服务端关闭空闲连接的时刻，机器负载高时量到的值会比超时略短；这次联调没有改任何 Go 代码，与它无关。整套大约 55 秒，几乎全部在 `internal/bridge` 上。
+
+**观察（都不是缺陷，代码没有改）。**
+
+- 直接给 `--server-url` 的 Inspector 运行不写目录文件和客户端配置文件，两个路径都指到临时目录后，那里没有出现它们。`~/.mcp-inspector/storage` 目录的修改时间在 Inspector 运行时变了，里面仍是空的。
+- `upstream process started` 的 pid 是 mt 启动的那一层（`npm exec`），`node` 在它下面两层。`--stop` 之后三层都不在了。
+
+**没有验证的。**
+
+- `auto` 和 `modern` 只跑了 `tools/list`，工具调用只以 `legacy` 跑了 `echo`；也没有看 `auto` 最终协商的是哪一代。
+- 第 9 节的其余各条（订阅的报错、“需要输入”的报错、进度通知、断开取消、未鉴权的请求不启动上游）由自动化测试覆盖，这次没有用真实客户端重跑。
+- 只说旧协议的真实上游：第 10 节探路时用 SDK 客户端试过，这次没有用。
+
 ## 附：依据
 
 路径相对模块根目录，行号对应 go-sdk v1.9.1。

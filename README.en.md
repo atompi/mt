@@ -9,10 +9,10 @@ Many MCP servers can only be used through stdio, on the machine they run on. mt 
 ## Features
 
 - One YAML file for any number of MCP servers, each with its own listen address, token, upstream process and tag in the log.
-- Both generations of the MCP protocol; a `stateless` switch per bridge selects which one to serve (see [Choosing a mode](#choosing-a-mode)).
+- Both generations of the MCP protocol: one bridge serves the clients that start with `initialize` and those that declare 2026-07-28 at the same time, with nothing to configure.
 - Bearer token authentication, checked before the request body is read.
-- As transparent to the client as possible: tools, prompts, resources, notifications, cancellation, multi-round requests and upstream-initiated requests are relayed as they are.
-- The upstream processes are managed: one ends with its session, and a shared one is restarted after it exits.
+- As transparent to the client as possible: tools, prompts, resources, progress notifications and cancellation are relayed as they are.
+- The upstream process is managed: one per bridge, shared by every client and restarted after it exits.
 - Logs go to a file that rotates by itself, and `-d` runs mt in the background.
 
 ## Requirements
@@ -52,11 +52,11 @@ bin/mt --help
    bin/mt -d                                # in the background, see [Running in the background](#running-in-the-background)
    ```
 
-3. Connect a client. With MCP Inspector against the stateless bridge of the example:
+3. Connect a client. With MCP Inspector against the first bridge of the example; all three of its `--protocol-era` settings connect to it:
 
    ```bash
-   npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8081/mcp --transport http \
-     --protocol-era modern --header "Authorization: Bearer <token>" --method tools/list
+   npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport http \
+     --header "Authorization: Bearer <token>" --method tools/list
    ```
 
 ## Configuration
@@ -75,7 +75,6 @@ mcps:
 - name: my-server
   listen: 127.0.0.1:8080
   token: a-long-random-string
-  stateless: false
   cmd: npx
   args:
   - -y
@@ -105,7 +104,6 @@ The fields of each bridge:
 | `name` | yes | The bridge's name, unique in the file. It tags the bridge's log lines and the lines logged from its upstream's stderr. |
 | `listen` | yes | The `host:port` to listen on. No two bridges may share one. |
 | `token` | yes | The bearer token clients must send. Not empty; no whitespace or control characters. |
-| `stateless` | no | The mode switch, `false` by default. See the next section. |
 | `cmd` | yes | The command that starts the upstream server. |
 | `args` | no | The arguments passed to the command. |
 | `env` | no | Environment variables, each entry a single `NAME: value` pair. The upstream process runs with mt's own environment plus these. |
@@ -113,29 +111,40 @@ The fields of each bridge:
 Things worth knowing:
 
 - The file is parsed strictly: a misspelled field name is an error, not something quietly ignored.
+- An old configuration that still carries `stateless` fails at start, with an error that names the bridge and the field and says to delete the line: `mcps[0] (my-server): "stateless" is no longer a setting, every bridge serves both protocol generations without sessions; delete this line`.
 - YAML reserves some characters. A value that starts with `@`, as npm package names do, must be quoted.
 - mt warns when the configuration file is readable by other users, since it holds tokens in plain text. `chmod 600` keeps it quiet.
 - Nothing in an HTTP request can change the upstream's command, arguments or environment; those come from the configuration only.
 
-## Choosing a mode
+## How it works
 
-MCP has two generations of protocol. The older one (2025-11-25 and earlier) begins with an `initialize` handshake and works through a session afterwards. The newer one (2026-07-28) has no `initialize`; every request carries the protocol version it speaks. A bridge serves exactly one of them:
+MCP has two generations of protocol. The older one (2025-11-25 and earlier) begins with an `initialize` handshake and works through a session afterwards. The newer one (2026-07-28) has no `initialize`; every request carries the protocol version it speaks.
 
-| | `stateless: false` (default) | `stateless: true` |
-| --- | --- | --- |
-| Serves clients that | start with `initialize` | send no `initialize` and declare version 2026-07-28 |
-| Upstream processes | one per client session | one shared by every request, restarted if it exits |
-| Sessions | closed after an hour without a POST, or by a `DELETE`; the upstream exits with them | none; each request stands alone |
+A bridge keeps no sessions. It has one upstream process, which every client shares, and so is the state inside that process, such as logins and conversation history. Clients of both generations connect to the same bridge, with nothing to configure; which generation the upstream speaks does not matter either, as mt finds that out itself, and tools, prompts and resources are available in every combination; the exceptions are listed under [Known limitations](#known-limitations).
 
-Which generation the upstream speaks does not matter: both work in either mode. Tools, prompts and resources are available in every combination; the exceptions are listed under [Known limitations](#known-limitations).
+- **Clients that start with `initialize`** shake hands as usual, they just get no session id: the response headers carry no `Mcp-Session-Id`, so later requests send none. Tools, prompts, resources and completion work; a call that carries a progress token gets its progress notifications in that call's response stream.
+- **Clients that declare 2026-07-28** take the newer generation. A client that speaks both takes the newer one as well.
 
-Choosing wrong is easy to notice and to fix: a client of the other generation gets HTTP 400, and the response says which setting to use.
+What a legacy client does not get, all of it a direct consequence of having no session:
+
+- An upstream process of its own.
+- A standalone event stream opened with GET: 405.
+- `DELETE`: 405.
+- `notifications/cancelled` has no effect. To cancel a call, disconnect from that request's response stream; the call on the upstream is cancelled with it.
+- List-changed notifications outside a request: they reach only the `subscriptions/listen` streams a modern client keeps open.
+- The upstream's elicitation and sampling.
+
+A legacy client that sends `resources/subscribe` or `resources/unsubscribe` gets an error saying so, rather than a success whose updates never come.
+
+Requests an upstream sends on its own — sampling, elicitation, reading roots — are available to no client; the upstream gets an error from mt. Elicitation that an upstream poses as an input-required result is for modern clients only, which retry by themselves; a legacy client gets an error saying so.
+
+To keep clients apart, give each one a bridge of its own: a distinct port and token, pointing at the same upstream command, with an upstream process of its own.
 
 ## Connecting a client
 
 The endpoint is `http://<host>:<port>/mcp`, and every request carries `Authorization: Bearer <token>`. Any client that supports Streamable HTTP with a custom header can connect.
 
-Claude Code, for a bridge in the default mode:
+Claude Code:
 
 ```bash
 claude mcp add --transport http my-server http://127.0.0.1:8080/mcp \
@@ -145,7 +154,7 @@ claude mcp add --transport http my-server http://127.0.0.1:8080/mcp \
 MCP Inspector:
 
 ```bash
-# List the tools of a stateful bridge
+# List the tools
 npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8080/mcp --transport http \
   --header "Authorization: Bearer <token>" --method tools/list
 
@@ -155,9 +164,9 @@ npx @modelcontextprotocol/inspector --cli --transport http --server-url http://1
   --tool-name <tool> --tool-args-json '{}'
 ```
 
-The Inspector speaks the older generation by default. For a stateless bridge add `--protocol-era modern`; `--protocol-era auto` connects to either. npm 12 echoes the command line of what it starts to stderr, token included, so mind that in terminals and CI logs that are kept.
+The Inspector's `--protocol-era` has three settings, `legacy`, `auto` and `modern`, and all three connect to the same bridge: `legacy` starts with `initialize`, `modern` declares 2026-07-28, and `auto` probes first and then picks. Given a URL directly, as above, it defaults to `legacy`. npm 12 echoes the command line of what it starts to stderr, token included, so mind that in terminals and CI logs that are kept.
 
-curl, against a stateless bridge:
+curl, speaking the newer generation:
 
 ```bash
 curl -s http://127.0.0.1:8081/mcp \
@@ -169,7 +178,7 @@ curl -s http://127.0.0.1:8081/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"curl","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-curl, against a stateful bridge:
+curl, speaking the older generation:
 
 ```bash
 BASE=http://127.0.0.1:8080/mcp
@@ -177,19 +186,15 @@ AUTH="Authorization: Bearer <token>"
 JSON="Content-Type: application/json"
 SSE="Accept: application/json, text/event-stream"
 
-# 1. The handshake. The response headers carry Mcp-Session-Id.
+# 1. The handshake. The response headers carry no Mcp-Session-Id: the bridge keeps no sessions.
 curl -s -D - $BASE -H "$AUTH" -H "$JSON" -H "$SSE" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 
-# 2. Every later request carries that session id.
-SID=<the value of Mcp-Session-Id>
-curl -s $BASE -H "$AUTH" -H "$JSON" -H "$SSE" -H "Mcp-Session-Id: $SID" \
+# 2. Later requests go out as usual, with no session id.
+curl -s $BASE -H "$AUTH" -H "$JSON" -H "$SSE" \
   -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-curl -s $BASE -H "$AUTH" -H "$JSON" -H "$SSE" -H "Mcp-Session-Id: $SID" \
+curl -s $BASE -H "$AUTH" -H "$JSON" -H "$SSE" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-
-# 3. End the session; its upstream process exits with it.
-curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 ```
 
 ## Security
@@ -198,7 +203,8 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - **Listen address.** The example binds to `127.0.0.1`. `0.0.0.0` opens the bridge to the network; then use a long random token and put TLS in front.
 - **No TLS, no OAuth.** Terminate TLS at a reverse proxy when clients are not on the same host. While mt listens on a loopback address it accepts only requests whose `Host` header is a loopback name as well, which is the SDK's DNS-rebinding protection. A reverse proxy on the same machine must therefore set the `Host` it forwards to a loopback one, or its requests get 403.
 - **No browser access.** Cross-site requests from a browser are rejected with 403; CORS is not supported.
-- **No quotas.** There is no limit on sessions or upstream processes, so a client that holds a token can start as many as it likes.
+- **One shared upstream.** Every client of a bridge shares one token and one upstream process, so logins, conversation history and the like inside the upstream are visible to all of them. To keep clients apart, give each one a bridge of its own; see [How it works](#how-it-works).
+- **No quotas.** There is no limit on concurrent requests, so a client that holds a token can send as many at a time as it likes, all of them answered by that one upstream process.
 - **Log file.** A log file mt creates is mode 0600; other users cannot read it.
 - **Stopping.** `--stop` sends SIGTERM only to the process the pid file names.
 
@@ -221,15 +227,16 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - `bin/mt --stop` sends SIGTERM to a running mt and prints `stopped (pid N)` once it is gone, exit code 0; when nothing runs it prints `mt is not running`, exit code 0. It waits at most 25 seconds; a timeout is an error with exit code 1. It never sends SIGKILL, which would leave the upstream processes behind. `--stop`, `--status` and `-d` cannot be combined.
 - Both commands find the process through the pid file. It is created and removed in daemon mode only; `server.pid_file` decides where, by default beside the log file: `logs/mt.log` goes with `logs/mt.pid`. Once the pid file is gone, only `kill` can stop mt.
 - Daemon mode is for Linux and macOS only; elsewhere `-d` fails with `daemon mode is only supported on Linux and macOS`. `--stop` and `--status` answer `mt is not running` and `not running` as usual where there is no pid file, and fail with the same error only where there is one. For a long-running installation prefer a service manager such as systemd; mt does not restart itself after a crash.
-- In the foreground, Ctrl+C and SIGTERM behave as before: every session and upstream process is closed, then mt exits with code 0. The daemon ignores SIGHUP and runs the same shutdown on SIGTERM.
+- In the foreground, Ctrl+C and SIGTERM behave as before: every upstream process is closed, then mt exits with code 0. The daemon ignores SIGHUP and runs the same shutdown on SIGTERM.
 
 ## Known limitations
 
 - No support for the deprecated HTTP+SSE transport (2024-11-05), for hot-reloading the configuration, or for a health endpoint.
-- Requests a legacy upstream sends on its own — elicitation, sampling, reading roots — work only on a stateful bridge. On a stateless bridge they fail.
-- When the upstream also speaks the newer protocol generation, its log notifications do not reach the client. Progress and list-changed notifications do.
-- If an upstream does not answer a method it does not know, the first connection of each bridge waits up to 60 seconds before falling back to a direct handshake.
-- On a stateful bridge, the upstream's own requests travel on the session's standalone SSE stream, which the client has to keep open.
+- Every client of a bridge shares one upstream process and its state; see [How it works](#how-it-works).
+- A client that starts with `initialize` gets no upstream of its own, no standalone event stream, no `DELETE`, no `notifications/cancelled`, no list-changed notifications outside a request, and no elicitation or sampling from the upstream; see [How it works](#how-it-works).
+- Requests an upstream sends on its own — sampling, elicitation, reading roots — are available to no client. Elicitation that an upstream poses as an input-required result is for modern clients only.
+- While the shared upstream is connecting, every request on the bridge queues. If an upstream does not answer a method it does not know, the first connection of each bridge waits up to 60 seconds before falling back to a direct handshake.
+- When the upstream also speaks the newer protocol generation, its log notifications do not reach the client. Progress notifications still reach the call that carries the progress token; list-changed notifications reach only the `subscriptions/listen` streams a modern client keeps open.
 - Logs rotate by size only, not by day, and a rotated file is named after the moment of rotation.
 - A failed log write is silent, and in daemon mode there is nowhere else to report it; logging recovers on its own once the trouble is over.
 - A single log line longer than `log.max_size` does not make it into the file. Log lines are a few KB at most, so this does not happen in practice.
@@ -239,7 +246,7 @@ curl -s -X DELETE $BASE -H "$AUTH" -H "Mcp-Session-Id: $SID"
 - On a system that does not reap orphans, such as a container whose pid 1 is `sleep infinity`, a daemon that crashes stays as a zombie beside its pid file: `--status` reports it running and `mt -d` refuses to start until the pid file is removed by hand. A daemon that is stopped normally is not affected.
 - There is no restart after a crash; use systemd for that.
 
-The complete list for the bridges is section 7 of the [design document](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md), which is written in Chinese; the one for logging and the background mode is section 7 of the [design document for file logging and daemon mode](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md).
+The complete list for the bridges is spread over section 7 of two design documents, both written in Chinese: section 7 of the [design for the sessionless bridge](docs/superpowers/specs/2026-12-26-mt-stateless-for-both-generations-design.md) with the section 5.5 it refers to, plus the entries unrelated to sessions in section 7 of the [main design document](docs/superpowers/specs/2026-12-24-mt-stdio-http-bridge-design.md), whose session-related entries the former supersedes. The one for logging and the background mode is section 7 of the [design document for file logging and daemon mode](docs/superpowers/specs/2026-12-25-mt-logging-and-daemon-design.md).
 
 ## Development
 
@@ -247,7 +254,7 @@ The complete list for the bridges is section 7 of the [design document](docs/sup
 CGO_ENABLED=1 go test -race -count=1 ./...
 ```
 
-The tests start real subprocesses and HTTP servers and take about a minute and a half. The race detector needs cgo, hence the variable.
+The tests start real subprocesses and HTTP servers and take about a minute, nearly all of it in `internal/bridge`. The race detector needs cgo, hence the variable.
 
 | Directory | Holds |
 | --- | --- |

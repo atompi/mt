@@ -21,27 +21,18 @@ server:
   # pid_file: logs/mt.pid
 
 mcps:
-  # A stateful bridge, the default when `stateless` is left out. Each client
-  # session gets an upstream process of its own, which exits with the
-  # session. It serves clients that start with an `initialize` request.
   - name: sequential-thinking
     listen: 127.0.0.1:8080
     token: change-me
-    stateless: false
     cmd: npx
     args:
       - -y
       # Quote a value that starts with @: YAML reserves that character.
       - "@modelcontextprotocol/server-sequential-thinking"
 
-  # A stateless bridge. One upstream process serves every request, and a new
-  # one is started if it exits. It serves clients that speak protocol version
-  # 2026-07-28 and send no `initialize`. Set `stateless: false` instead if
-  # that is what your client sends.
   - name: minimax
     listen: 127.0.0.1:8081
     token: change-me
-    stateless: true
     cmd: uvx
     args:
       - minimax-coding-plan-mcp
