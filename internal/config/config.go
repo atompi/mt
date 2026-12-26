@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -64,13 +65,31 @@ type rawRoot struct {
 }
 
 func Load(path string) (Root, error) {
-	f, err := os.Open(path)
+	content, err := os.ReadFile(path)
 	if err != nil {
 		return Root{}, err
 	}
-	defer f.Close()
+	// The strict decoder would only say the field is unknown, which leaves
+	// the reader without a fix; a setting the bridge dropped is worth
+	// naming before the document is judged by its own rules. A document
+	// the loose pass cannot read goes on to the strict one, which reports
+	// what is actually wrong.
+	var loose struct {
+		MCPs []map[string]any `yaml:"mcps"`
+	}
+	if err := yaml.Unmarshal(content, &loose); err == nil {
+		for i, m := range loose.MCPs {
+			if _, ok := m["stateless"]; ok {
+				loc := fmt.Sprintf("mcps[%d]", i)
+				if name, _ := m["name"].(string); name != "" {
+					loc = fmt.Sprintf("mcps[%d] (%s)", i, name)
+				}
+				return Root{}, fmt.Errorf(`%s: "stateless" is no longer a setting, every bridge serves both protocol generations without sessions; delete this line`, loc)
+			}
+		}
+	}
 	var raw rawRoot
-	dec := yaml.NewDecoder(f)
+	dec := yaml.NewDecoder(bytes.NewReader(content))
 	dec.KnownFields(true)
 	if err := dec.Decode(&raw); err != nil {
 		if errors.Is(err, io.EOF) {

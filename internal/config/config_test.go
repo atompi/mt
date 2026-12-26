@@ -165,3 +165,17 @@ func TestLoad_EmptyFileIsAnErrorNamingTheFile(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_StatelessIsGoneAndSaysSo(t *testing.T) {
+	for _, tt := range []struct{ name, yaml, want string }{
+		{"named bridge", oneValid + "  stateless: true\n", `mcps[0] (a): "stateless" is no longer a setting`},
+		{"second bridge", oneValid + "- name: b\n  listen: 127.0.0.1:8081\n  token: t\n  stateless: false\n  cmd: x\n", `mcps[1] (b): "stateless" is no longer a setting`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeFile(t, tt.yaml, 0o600))
+			if err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "delete this line") {
+				t.Fatalf("err = %v, want it to name the bridge and the field and say to delete the line", err)
+			}
+		})
+	}
+}
