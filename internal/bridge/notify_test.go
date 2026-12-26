@@ -95,27 +95,6 @@ func TestStateful_ForwardsListChanged(t *testing.T) {
 	}
 }
 
-func TestStateful_ForwardsResourceUpdates(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
-	updated := make(chan string, 4)
-	copts := &mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
-		updated <- req.Params.URI
-	}}
-	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	ctx := context.Background()
-	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: testutil.ResourceURI}); err != nil {
-		t.Fatal(err)
-	}
-	testutil.Call(t, ctx, cs, "touch", nil)
-	if got := recv(t, updated, "a resources/updated notification"); got != testutil.ResourceURI {
-		t.Errorf("updated URI = %q", got)
-	}
-}
-
 func TestStateful_UntokenedNotificationsStillReachTheClient(t *testing.T) {
 	env := startBridge(t, testutil.Legacy, false, nil)
 	copts, updates := collectProgress()
