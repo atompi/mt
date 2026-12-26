@@ -1,5 +1,8 @@
 package bridge
 
+// The tests in this file are about the bridge's one shared upstream and its
+// link, which every client reaches, whichever generation it speaks.
+
 import (
 	"bytes"
 	"context"
@@ -184,7 +187,7 @@ func TestBridge_LegacyUpstreamServesModernClients(t *testing.T) {
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, err := cs.CallTool(callCtx, &mcp.CallToolParams{Name: "elicit_legacy", Arguments: map[string]any{"message": "q"}}); err == nil {
-		t.Error("an upstream request cannot reach a stateless client; it must fail instead of hanging")
+		t.Error("an upstream request cannot reach a modern client; it must fail instead of hanging")
 	}
 }
 

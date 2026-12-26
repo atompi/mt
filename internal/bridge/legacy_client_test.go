@@ -5,6 +5,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +23,9 @@ import (
 )
 
 func TestBridge_ServesLegacyClients(t *testing.T) {
-	for _, behavior := range []string{testutil.Dual, testutil.Legacy} {
+	// A modern-only upstream is here too: the upstream's generation must not
+	// change what a client of either generation can use.
+	for _, behavior := range []string{testutil.Dual, testutil.Legacy, testutil.Modern} {
 		t.Run(behavior, func(t *testing.T) {
 			env := startBridge(t, behavior, nil)
 			_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil)
@@ -29,11 +33,21 @@ func TestBridge_ServesLegacyClients(t *testing.T) {
 				t.Fatalf("a legacy client must connect: %v", err)
 			}
 			defer cs.Close()
-			if got := cs.InitializeResult().ProtocolVersion; got != "2025-11-25" {
-				t.Errorf("negotiated %q, want the version the client asked for", got)
+			got := cs.InitializeResult()
+			if got.ProtocolVersion != "2025-11-25" {
+				t.Errorf("negotiated %q, want the version the client asked for", got.ProtocolVersion)
 			}
-			if info := cs.InitializeResult().ServerInfo; info == nil || info.Name != testutil.ServerName {
+			if info := got.ServerInfo; info == nil || info.Name != testutil.ServerName {
 				t.Errorf("initialize answered with %+v, want the upstream's identity", info)
+			}
+			if got.Capabilities == nil || got.Capabilities.Tools == nil {
+				t.Errorf("initialize answered with capabilities %+v, want the upstream's", got.Capabilities)
+			}
+			if got.Instructions != testutil.Instructions {
+				t.Errorf("instructions = %q, want the upstream's", got.Instructions)
+			}
+			if res, err := cs.ListTools(context.Background(), nil); err != nil || !slices.Equal(testutil.ToolNamesOf(res.Tools), testutil.ToolNames) {
+				t.Errorf("tools = %+v, %v, want the upstream's", res, err)
 			}
 			if got := testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "legacy"}); got != "hello legacy" {
 				t.Errorf("echo = %q", got)
@@ -46,7 +60,10 @@ func TestBridge_ServesLegacyClients(t *testing.T) {
 func TestBridge_LegacyHandshakeAssignsNoSession(t *testing.T) {
 	env := startBridge(t, testutil.Dual, nil)
 	resp := post(t, context.Background(), env, initializeBody, nil)
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("initialize: status %d, body %s", resp.StatusCode, raw)
 	}
@@ -58,7 +75,10 @@ func TestBridge_LegacyHandshakeAssignsNoSession(t *testing.T) {
 	}
 	// A later request carries no session id, because there is none, and is served all the same.
 	resp = post(t, context.Background(), env, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, map[string]string{"MCP-Protocol-Version": "2025-11-25"})
-	raw, _ = io.ReadAll(resp.Body)
+	raw, err = io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"echo"`) {
 		t.Errorf("tools/list without a session: status %d, body %s", resp.StatusCode, raw)
 	}
@@ -83,19 +103,81 @@ func TestBridge_LegacyHandshakeAssignsNoSession(t *testing.T) {
 
 func TestBridge_LegacyAndModernClientsShareOneUpstream(t *testing.T) {
 	env := startBridge(t, testutil.Dual, nil)
-	legacy := connectLegacy(t, env, nil)
+	legacyOpts, legacyUpdates := collectProgress()
+	legacy := connectLegacy(t, env, legacyOpts)
 	defer legacy.Close()
-	modern := connectModern(t, env, nil)
+	modernOpts, modernUpdates := collectProgress()
+	modern := connectModern(t, env, modernOpts)
 	defer modern.Close()
 	ctx := context.Background()
-	for _, c := range []struct {
-		name string
-		cs   *mcp.ClientSession
-	}{{"legacy", legacy}, {"modern", modern}} {
+	clients := []struct {
+		name    string
+		cs      *mcp.ClientSession
+		updates <-chan progressUpdate
+	}{{"legacy", legacy, legacyUpdates}, {"modern", modern, modernUpdates}}
+	for _, c := range clients {
 		if got := testutil.Call(t, ctx, c.cs, "echo", map[string]any{"name": c.name}); got != "hello "+c.name {
 			t.Errorf("%s client: echo = %q", c.name, got)
 		}
 		testutil.WaitLivePIDs(t, env.PidDir, 1)
+	}
+
+	// A tokened call from each client at once: the notifications quoting a
+	// call's token go to the client that minted it, on that client's own
+	// request stream, with the two calls interleaved on the one upstream.
+	type heard struct {
+		client string
+		tokens []any
+		steps  []float64
+		err    error
+	}
+	results := make(chan heard, len(clients))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Go(func() {
+			<-start
+			h := heard{client: c.name}
+			res, err := c.cs.CallTool(ctx, &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": "tok-" + c.name}})
+			if err != nil || res == nil || len(res.Content) == 0 || res.Content[0].(*mcp.TextContent).Text != "done" {
+				h.err = fmt.Errorf("the call returned %+v, %v", res, err)
+			}
+			for range 2 {
+				if h.err != nil {
+					break
+				}
+				select {
+				case u := <-c.updates:
+					h.tokens = append(h.tokens, u.token)
+					h.steps = append(h.steps, u.progress)
+				case <-time.After(5 * time.Second):
+					h.err = errors.New("a progress notification never arrived")
+				}
+			}
+			results <- h
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	for h := range results {
+		if h.err != nil {
+			t.Errorf("%s client: %v", h.client, h.err)
+			continue
+		}
+		want := "tok-" + h.client
+		if len(h.tokens) != 2 || h.tokens[0] != want || h.tokens[1] != want || h.steps[0] != 1 || h.steps[1] != 2 {
+			t.Errorf("%s client heard %v %v, want two notifications with token %s and progress 1 then 2", h.client, h.tokens, h.steps, want)
+		}
+	}
+	// Neither hears anything of the other's call: with both returned and
+	// their own notifications in, no notification is left on either stream.
+	for _, c := range clients {
+		select {
+		case u := <-c.updates:
+			t.Errorf("%s client heard a notification it was not sent: %+v", c.name, u)
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 
@@ -154,14 +236,22 @@ func TestBridge_CancelledLegacyCallCancelsUpstream(t *testing.T) {
 }
 
 func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
-	env := startBridge(t, testutil.Dual, nil)
+	// A legacy upstream leg: a forwarded unsubscribe would reach the process
+	// here, where on a modern leg the SDK client answers it without asking.
+	env := startBridge(t, testutil.Legacy, nil)
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
-	err := cs.Subscribe(context.Background(), &mcp.SubscribeParams{URI: testutil.ResourceURI})
+	ctx := context.Background()
+	err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: testutil.ResourceURI})
 	if err == nil || !strings.Contains(err.Error(), "subscriptions cannot reach") {
-		t.Fatalf("subscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
+		t.Errorf("subscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
 	}
-	// Nothing may have reached the upstream either: its subscription would never be released.
+	err = cs.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: testutil.ResourceURI})
+	if err == nil || !strings.Contains(err.Error(), "subscriptions cannot reach") {
+		t.Errorf("unsubscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
+	}
+	// Nothing may have reached the upstream either: a subscribe would never
+	// be released, and an unsubscribe would end every listen on the URI.
 	env.b.mu.Lock()
 	l := env.b.shared
 	env.b.mu.Unlock()
@@ -169,6 +259,9 @@ func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
 	defer l.subMu.Unlock()
 	if len(l.subs) != 0 {
 		t.Errorf("the upstream was subscribed to %v", slices.Collect(maps.Keys(l.subs)))
+	}
+	if _, err := os.Stat(filepath.Join(env.PidDir, "unsubscribed")); err == nil {
+		t.Error("the upstream was asked to unsubscribe")
 	}
 }
 

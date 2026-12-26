@@ -76,22 +76,30 @@ func checkTeardown(t *testing.T, env *testEnv, start time.Time, call <-chan stru
 	}
 }
 
-// A tool call in flight must not hold the bridge open at shutdown. The shared
-// link is released by closing its upstream directly, which waits for the
-// upstream connection to go idle; ending the link cancels the call, that
-// cancellation is what makes the connection idle, and the proxy's handler
-// parked on the call returns, so its session closes too.
+// A tool call in flight, from a client of either generation, must not hold
+// the bridge open at shutdown. The shared link is released by closing its
+// upstream directly, which waits for the upstream connection to go idle;
+// ending the link cancels the call, that cancellation is what makes the
+// connection idle, and the proxy's handler parked on the call returns, so its
+// session closes too.
 func TestBridge_ShutdownEndsACallInFlight(t *testing.T) {
-	shortenShutdown(t, 6*time.Second)
-	env := startBridge(t, testutil.Dual, nil)
-	cs := connectModern(t, env, nil)
-	testutil.WaitLivePIDs(t, env.PidDir, 1)
-	call := slowCallInFlight(t, env, cs)
-	start := time.Now()
-	if err := env.stop(); err != nil {
-		t.Fatalf("Serve returned %v", err)
+	for _, c := range []struct {
+		name    string
+		connect func(*testing.T, *testEnv, *mcp.ClientOptions) *mcp.ClientSession
+	}{{"legacy", connectLegacy}, {"modern", connectModern}} {
+		t.Run(c.name, func(t *testing.T) {
+			shortenShutdown(t, 6*time.Second)
+			env := startBridge(t, testutil.Dual, nil)
+			cs := c.connect(t, env, nil)
+			testutil.WaitLivePIDs(t, env.PidDir, 1)
+			call := slowCallInFlight(t, env, cs)
+			start := time.Now()
+			if err := env.stop(); err != nil {
+				t.Fatalf("Serve returned %v", err)
+			}
+			checkTeardown(t, env, start, call)
+		})
 	}
-	checkTeardown(t, env, start, call)
 }
 
 // The shared connect holds the bridge's mutex, and Serve ends the lifetime
@@ -112,8 +120,10 @@ func TestBridge_ShutdownDuringTheSharedConnectLeavesNoProcess(t *testing.T) {
 	if err := env.stop(); err != nil {
 		t.Fatalf("Serve returned %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Errorf("shutdown took %v while a shared connect was in flight", elapsed)
+	// The connect's two attempts would take 10s between them, so a bound
+	// there could not tell a cancelled connect from one that ran its course.
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("shutdown took %v while a shared connect was in flight, want the connect cancelled", elapsed)
 	}
 	testutil.WaitLivePIDs(t, env.PidDir, 0)
 }

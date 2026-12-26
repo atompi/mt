@@ -277,6 +277,10 @@ func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	// Timed from before the request is sent, since the server's idle timer
+	// starts only once it has answered: a start taken after reading the
+	// response measures one round trip less than the timeout.
+	start := time.Now()
 	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n\r\n", EndpointPath, addr, env.Token)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
@@ -284,7 +288,6 @@ func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	start := time.Now()
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 		t.Errorf("an idle connection was not closed by the server after its response: %v", err)

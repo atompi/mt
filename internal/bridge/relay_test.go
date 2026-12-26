@@ -240,7 +240,7 @@ func TestBridge_DualEraUpstreamOnItsModernLeg(t *testing.T) {
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
 
-	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}`, map[string]string{"Mcp-Session-Id": cs.ID()})
+	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}`, nil)
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "-32601") || strings.Contains(string(raw), testutil.Instructions) {
 		t.Errorf("a header-less server/discover on a legacy request: status %d, body %s", resp.StatusCode, raw)

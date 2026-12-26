@@ -164,9 +164,15 @@ func newServer(behavior string) *mcp.Server {
 		Instructions: Instructions,
 		// Discard helper-side logs so they never pollute test output; failures
 		// still surface as JSON-RPC errors.
-		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
-		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
-		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SubscribeHandler: func(context.Context, *mcp.SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error {
+			// unsubscribed tells a test the upstream was asked to unsubscribe.
+			if piddir := os.Getenv(EnvPiddir); piddir != "" {
+				return os.WriteFile(filepath.Join(piddir, "unsubscribed"), nil, 0o666)
+			}
+			return nil
+		},
 		CompletionHandler: func(context.Context, *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
 			return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{"alpha", "beta"}}}, nil
 		},

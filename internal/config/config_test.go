@@ -170,6 +170,8 @@ func TestLoad_StatelessIsGoneAndSaysSo(t *testing.T) {
 	for _, tt := range []struct{ name, yaml, want string }{
 		{"named bridge", oneValid + "  stateless: true\n", `mcps[0] (a): "stateless" is no longer a setting`},
 		{"second bridge", oneValid + "- name: b\n  listen: 127.0.0.1:8081\n  token: t\n  stateless: false\n  cmd: x\n", `mcps[1] (b): "stateless" is no longer a setting`},
+		// A key with no value counts as present: the line is there, and must go.
+		{"no value", oneValid + "  stateless:\n", `mcps[0] (a): "stateless" is no longer a setting`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Load(writeFile(t, tt.yaml, 0o600))
