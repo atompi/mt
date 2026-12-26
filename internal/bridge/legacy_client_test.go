@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/atompi/mt/internal/testutil"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -245,10 +246,14 @@ func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
 	err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: testutil.ResourceURI})
 	if err == nil || !strings.Contains(err.Error(), "subscriptions cannot reach") {
 		t.Errorf("subscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
+	} else {
+		assertRefusalCode(t, "subscribe", err)
 	}
 	err = cs.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: testutil.ResourceURI})
 	if err == nil || !strings.Contains(err.Error(), "subscriptions cannot reach") {
 		t.Errorf("unsubscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
+	} else {
+		assertRefusalCode(t, "unsubscribe", err)
 	}
 	// Nothing may have reached the upstream either: a subscribe would never
 	// be released, and an unsubscribe would end every listen on the URI.
@@ -265,6 +270,21 @@ func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
 	}
 }
 
+// assertRefusalCode checks that a refusal reaches the client with the code of
+// Invalid request. The SDK sends an error that carries no code of its own as
+// Internal error, which a client logs as a fault in the server.
+func assertRefusalCode(t *testing.T, what string, err error) {
+	t.Helper()
+	var jerr *jsonrpc.Error
+	if !errors.As(err, &jerr) {
+		t.Errorf("%s = %v, want a JSON-RPC error with a code", what, err)
+		return
+	}
+	if jerr.Code != -32600 {
+		t.Errorf("%s = JSON-RPC code %d, want -32600 Invalid request: %v", what, jerr.Code, err)
+	}
+}
+
 func TestBridge_LegacyClientIsToldWhenTheUpstreamNeedsInput(t *testing.T) {
 	env := startBridge(t, testutil.Dual, nil)
 	cs := connectLegacy(t, env, nil)
@@ -273,6 +293,7 @@ func TestBridge_LegacyClientIsToldWhenTheUpstreamNeedsInput(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "needs input") {
 		t.Fatalf("elicit_mrtr = %v, want an error saying the upstream needs input", err)
 	}
+	assertRefusalCode(t, "elicit_mrtr", err)
 }
 
 // A result that reports input required while asking for nothing is the server
@@ -284,6 +305,8 @@ func TestBridge_LoadSheddingIsAnError(t *testing.T) {
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "shed"})
 	if err == nil || !strings.Contains(err.Error(), "the server is busy, retry later") {
 		t.Errorf("err = %v, want the load-shedding error", err)
+	} else {
+		assertRefusalCode(t, "shed", err)
 	}
 }
 

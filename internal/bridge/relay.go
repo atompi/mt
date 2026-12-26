@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -43,11 +42,13 @@ const (
 
 // errBusy answers a result that reports input required but carries neither
 // requests nor a state: the upstream is shedding load, and a client can act
-// on the error, not on the result.
-var errBusy = errors.New("the server is busy, retry later")
+// on the error, not on the result. It and errLegacyInput carry the code of
+// Invalid request: the SDK sends an error without one as Internal error,
+// which a client logs as a fault in the server.
+var errBusy = &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "the server is busy, retry later"}
 
 // errLegacyInput answers a legacy client whose upstream needs input.
-var errLegacyInput = errors.New("the upstream needs input, which a client of protocol versions before 2026-07-28 can only be asked for over a session; this bridge keeps none")
+var errLegacyInput = &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "the upstream needs input, which a client of protocol versions before 2026-07-28 can only be asked for over a session; this bridge keeps none"}
 
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the

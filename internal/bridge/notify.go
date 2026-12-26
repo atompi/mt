@@ -38,8 +38,10 @@ var errNoProxy = errors.New("the proxy server is not mounted yet")
 
 // errLegacySubscribe answers resources/subscribe and resources/unsubscribe
 // from a session of the legacy generation: forwarded, the upstream would
-// subscribe to a resource nobody listens to and never release it.
-var errLegacySubscribe = errors.New("subscriptions cannot reach a client of protocol versions before 2026-07-28: this bridge keeps no sessions")
+// subscribe to a resource nobody listens to and never release it. It carries
+// the code of Invalid request: the SDK sends an error without one as Internal
+// error, which a client logs as a fault in the server.
+var errLegacySubscribe = &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "subscriptions cannot reach a client of protocol versions before 2026-07-28: this bridge keeps no sessions"}
 
 // requestIsModern reports whether req came from a session that speaks the new
 // protocol. A legacy resources/subscribe arrives on a temporary session that
