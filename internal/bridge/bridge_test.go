@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -92,15 +91,6 @@ func startBridge(t *testing.T, behavior string, tune func(*Options)) *testEnv {
 		}
 	})
 	return &testEnv{URL: "http://" + b.Addr() + EndpointPath, Token: "secret", PidDir: pidDir, Logs: logs, b: b, stopFn: stop, out: out}
-}
-
-func hasTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string) bool {
-	t.Helper()
-	res, err := cs.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return slices.Contains(testutil.ToolNamesOf(res.Tools), name)
 }
 
 const initializeBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`

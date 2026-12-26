@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -44,15 +43,13 @@ const (
 	SilentServerName = "silent-upstream"
 	ResourceURI      = "test://doc"
 	DocBody          = "doc body"
-	// AddedURI is the resource the add_resource tool registers.
-	AddedURI = "test://added"
 
 	FailCode int64 = 4242
 
 	stderrLine = "upstream stderr line"
 )
 
-var ToolNames = []string{"add_prompt", "add_resource", "add_tool", "crash", "echo", "elicit_legacy", "elicit_mrtr", "fail", "log", "progress", "roots", "sample", "shed", "slow", "touch"}
+var ToolNames = []string{"add_tool", "crash", "echo", "elicit_legacy", "elicit_mrtr", "fail", "progress", "shed", "slow", "touch"}
 
 // Command describes the current test binary re-executed as the upstream
 // helper, in the same shape as config.Bridge.
@@ -190,7 +187,6 @@ func newServer(behavior string) *mcp.Server {
 		return nil, &jsonrpc.Error{Code: FailCode, Message: "upstream failure"}
 	})
 	add("progress", toolProgress)
-	add("log", toolLog)
 	add("slow", toolSlow)
 	add("crash", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		os.Exit(3)
@@ -203,20 +199,6 @@ func newServer(behavior string) *mcp.Server {
 			})
 		return textResult("added"), nil
 	})
-	add("add_prompt", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		server.AddPrompt(&mcp.Prompt{Name: "added_prompt"},
-			func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-				return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: "added prompt"}}}}, nil
-			})
-		return textResult("added"), nil
-	})
-	add("add_resource", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		server.AddResource(&mcp.Resource{URI: AddedURI, Name: "added", MIMEType: "text/plain"},
-			func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: "added resource"}}}, nil
-			})
-		return textResult("added"), nil
-	})
 	add("touch", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if err := server.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: ResourceURI}); err != nil {
 			return nil, err
@@ -226,33 +208,6 @@ func newServer(behavior string) *mcp.Server {
 	add("elicit_legacy", toolElicitLegacy)
 	add("elicit_mrtr", toolElicitMRTR)
 	add("shed", toolShed)
-	add("roots", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		ss := req.GetSession().(*mcp.ServerSession)
-		res, err := ss.ListRoots(ctx, &mcp.ListRootsParams{})
-		if err != nil {
-			return nil, err
-		}
-		uris := make([]string, len(res.Roots))
-		for i, r := range res.Roots {
-			uris[i] = r.URI
-		}
-		return textResult(strings.Join(uris, ",")), nil
-	})
-	add("sample", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		ss := req.GetSession().(*mcp.ServerSession)
-		res, err := ss.CreateMessage(ctx, &mcp.CreateMessageParams{
-			Messages:  []*mcp.SamplingMessage{{Role: "user", Content: &mcp.TextContent{Text: "hi"}}},
-			MaxTokens: 16,
-		})
-		if err != nil {
-			return nil, err
-		}
-		tc, ok := res.Content.(*mcp.TextContent)
-		if !ok {
-			return nil, fmt.Errorf("sampling content is %T, want *mcp.TextContent", res.Content)
-		}
-		return textResult(tc.Text), nil
-	})
 
 	server.AddPrompt(&mcp.Prompt{
 		Name:        "greet",
@@ -353,18 +308,6 @@ func toolProgress(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolR
 		}
 	}
 	return textResult("done"), nil
-}
-
-func toolLog(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	ss := req.GetSession().(*mcp.ServerSession)
-	p := &mcp.LoggingMessageParams{Level: "info", Data: "log line"}
-	if orig := req.Params.GetProgressToken(); orig != nil {
-		p.SetMeta(map[string]any{"progressToken": orig})
-	}
-	if err := ss.Log(ctx, p); err != nil {
-		return nil, err
-	}
-	return textResult("logged"), nil
 }
 
 func toolSlow(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

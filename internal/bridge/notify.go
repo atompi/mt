@@ -79,8 +79,8 @@ func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 
 // route picks the downstream side for a notification of kind: the request
 // whose progress token it quotes. A notification quoting no minted token,
-// or a retired one whose request is gone, has nothing to deliver to and is
-// dropped; ok is false then.
+// or one whose call has returned and dropped it, has nothing to deliver to
+// and is dropped; ok is false then.
 func (l *link) route(kind string, p mcp.Params) (down *mcp.ServerSession, to context.Context, ok bool) {
 	if down, to, ok := l.restoreToken(p); ok {
 		return down, to, true

@@ -39,40 +39,6 @@ func recv[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
-func TestRestoreTokenWritesBackARetiredToken(t *testing.T) {
-	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
-	first, release := l.registerToken(nil, context.Background(), "down")
-	release()
-	// A notification the SDK routes once its call's entry is retired, because
-	// settle gave up or the upstream sent it after its response: the client's
-	// token must still be written back, and it goes to the session rather than
-	// the request.
-	pn := &mcp.ProgressNotificationParams{ProgressToken: first}
-	pn.SetMeta(map[string]any{progressTokenKey: first})
-	if _, _, ok := l.restoreToken(pn); ok {
-		t.Error("a retired token still routes to its request")
-	}
-	if pn.ProgressToken != "down" || pn.GetMeta()[progressTokenKey] != "down" {
-		t.Errorf("a retired token was not written back: field %v, meta %v", pn.ProgressToken, pn.GetMeta()[progressTokenKey])
-	}
-
-	// Only the most recent retiredTokenLimit tokens linger.
-	var recent string
-	for i := range retiredTokenLimit {
-		recent, release = l.registerToken(nil, context.Background(), i)
-		release()
-	}
-	pn = &mcp.ProgressNotificationParams{ProgressToken: first}
-	if _, _, ok := l.restoreToken(pn); ok || pn.ProgressToken == "down" {
-		t.Error("a token retired retiredTokenLimit calls ago still lingers")
-	}
-	pn = &mcp.ProgressNotificationParams{ProgressToken: recent}
-	if _, _, ok := l.restoreToken(pn); ok || pn.ProgressToken != any(retiredTokenLimit-1) {
-		t.Errorf("the most recently retired token = %v, %v", pn.ProgressToken, ok)
-	}
-}
-
 // settleWaitsForHandling runs settle and fails the test if it returns before
 // a message is handled, which it then arranges; it reports whether settle
 // caught up.

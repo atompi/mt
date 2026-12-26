@@ -39,12 +39,6 @@ const (
 	// tokenPrefixBytes is how much randomness a link's progress token
 	// prefix carries.
 	tokenPrefixBytes = 16
-
-	// retiredTokenLimit bounds how many retired progress tokens a link keeps
-	// for notifications the SDK routes only after their call returned; the
-	// SDK's handler goroutine lags the read loop that retires a response by
-	// microseconds, not by hundreds of calls.
-	retiredTokenLimit = 256
 )
 
 // errBusy answers a result that reports input required but carries neither
@@ -57,9 +51,7 @@ var errLegacyInput = errors.New("the upstream needs input, which a client of pro
 
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the
-// request runs under. A retired entry keeps everything but ctx, so that a
-// notification the SDK routes only after the call returned is still mapped
-// back to the client's own token.
+// request runs under.
 type tokenEntry struct {
 	orig any
 	down *mcp.ServerSession
@@ -96,10 +88,8 @@ type link struct {
 	ending bool
 
 	// tokens maps the proxy progress tokens in flight to their downstream
-	// side, retired lists the released ones whose entry lingers, oldest
-	// first, and tokenSeq mints them; all guarded by mu.
+	// side, and tokenSeq mints them; both guarded by mu.
 	tokens   map[string]tokenEntry
-	retired  []string
 	tokenSeq int
 
 	// subs counts, per resource URI, the downstream listens that want the
@@ -577,7 +567,7 @@ type tokened interface {
 // mapped back. The returned release must run once the upstream call returned
 // and before its result goes downstream: it waits for the notifications the
 // upstream sent before its response, so they still reach the request's
-// stream, then retires the entry. It does nothing when q carries no token or
+// stream, then drops the entry. It does nothing when q carries no token or
 // the link has no prefix to mint one with, leaving the downstream token as
 // it is.
 func (l *link) swapProgressToken(u *upstream, ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
@@ -601,7 +591,7 @@ func (l *link) swapProgressToken(u *upstream, ss *mcp.ServerSession, ctx context
 // registerToken mints a proxy progress token for the downstream token orig,
 // recording the session and context to restore for it; the token is
 // mt-<prefix>-<counter> with the link's own random prefix. The returned
-// release retires the entry. Without a prefix nothing is minted or
+// release drops the entry. Without a prefix nothing is minted or
 // registered, and the token returned is "".
 func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig any) (string, func()) {
 	if l.tokenPrefix == "" {
@@ -618,27 +608,19 @@ func (l *link) registerToken(ss *mcp.ServerSession, ctx context.Context, orig an
 	return token, func() { l.retireToken(token) }
 }
 
-// retireToken drops the request context of token's entry but keeps the entry
-// for the notifications the SDK may route for it only now, keeping no more
-// than retiredTokenLimit such entries.
+// retireToken drops token's entry, so that a notification quoting it once its
+// call has returned finds no request to deliver to.
 func (l *link) retireToken(token string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry := l.tokens[token]
-	entry.ctx = nil
-	l.tokens[token] = entry
-	l.retired = append(l.retired, token)
-	if len(l.retired) > retiredTokenLimit {
-		delete(l.tokens, l.retired[0])
-		l.retired = l.retired[1:]
-	}
+	delete(l.tokens, token)
 }
 
 // restoreToken maps a progress token carried by p back to the downstream
 // request that minted it, writing the original token back wherever p carried
-// the proxy's, and returning that request's session and context. A retired
-// token is written back too but reports false: its request's stream is gone,
-// and such a notification goes to the session's standalone stream instead.
+// the proxy's, and returning that request's session and context. A token
+// that was never minted, or whose call has returned and dropped it, is a
+// miss and reports false.
 func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, bool) {
 	if paramsIsNil(p) {
 		return nil, nil, false
@@ -668,9 +650,6 @@ func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, 
 	}
 	if inMeta {
 		p.GetMeta()[progressTokenKey] = entry.orig
-	}
-	if entry.ctx == nil {
-		return nil, nil, false
 	}
 	return entry.down, entry.ctx, true
 }
