@@ -50,6 +50,19 @@ var errNoDownstream = errors.New("no downstream session to relay the upstream's 
 // upstream connecting and its identity being known.
 var errNoProxy = errors.New("the proxy server is not mounted yet")
 
+// errLegacySubscribe answers resources/subscribe and resources/unsubscribe
+// from a session of the legacy generation: forwarded, the upstream would
+// subscribe to a resource nobody listens to and never release it.
+var errLegacySubscribe = errors.New("subscriptions cannot reach a client of protocol versions before 2026-07-28: this bridge keeps no sessions")
+
+// requestIsModern reports whether req came from a session that speaks the new
+// protocol. A legacy resources/subscribe arrives on a temporary session that
+// says an old version; a modern listen arrives on one that says 2026-07-28.
+func requestIsModern(req interface{ GetSession() mcp.Session }) bool {
+	ss, _ := req.GetSession().(*mcp.ServerSession)
+	return ss != nil && downstreamIsModern(ss)
+}
+
 // relayNotifications sets on opts the handlers that carry the upstream's
 // notifications to this link's downstream session. They advertise no
 // capability, and every upstream can emit notifications, so they are set on
@@ -237,6 +250,9 @@ func refuseSentinelResource(context.Context, *mcp.ReadResourceRequest) (*mcp.Rea
 // through, the upstream hears of a URI when its first listen arrives and the
 // listens are counted, since its Unsubscribe would end them all.
 func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
+	if !requestIsModern(req) {
+		return errLegacySubscribe
+	}
 	u := l.upstream()
 	if u == nil {
 		return errNoUpstream(methodSubscribe)
@@ -259,6 +275,9 @@ func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
 }
 
 func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
+	if !requestIsModern(req) {
+		return errLegacySubscribe
+	}
 	u := l.upstream()
 	if u == nil {
 		return errNoUpstream(methodUnsubscribe)

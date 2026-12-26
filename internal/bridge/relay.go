@@ -43,17 +43,15 @@ const (
 	// SDK's handler goroutine lags the read loop that retires a response by
 	// microseconds, not by hundreds of calls.
 	retiredTokenLimit = 256
-
-	// maxInputRounds bounds the rounds one downstream request may make
-	// through an upstream that keeps asking for input; it is the SDK's own
-	// limit for the loop it runs.
-	maxInputRounds = 10
 )
 
 // errBusy answers a result that reports input required but carries neither
-// requests nor a state: the upstream is shedding load, and a legacy client
-// could act on the error, not on the result.
+// requests nor a state: the upstream is shedding load, and a client can act
+// on the error, not on the result.
 var errBusy = errors.New("the server is busy, retry later")
+
+// errLegacyInput answers a legacy client whose upstream needs input.
+var errLegacyInput = errors.New("the upstream needs input, which a client of protocol versions before 2026-07-28 can only be asked for over a session; this bridge keeps none")
 
 // errSessionEnded answers an initialize whose session ended while its
 // upstream was connecting: there is nobody left to serve the result to.
@@ -587,15 +585,15 @@ func (l *link) forwardSetLoggingLevel(ctx context.Context, next mcp.MethodHandle
 // forward relays a request to the upstream, under a context ending with the
 // link. The methods that may come back asking for input go through relayMRTR,
 // so the token an upstream's progress notifications quote stays registered
-// for every round, and the barrier before the response runs once, before the
-// final result goes downstream.
+// for the call, and the barrier before the response runs before the result
+// goes downstream.
 func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	u := l.upstream()
 	if u == nil {
 		return nil, errNoUpstream(method)
 	}
-	// Every round, upstream and downstream alike, runs under callCtx: the
-	// relayMRTR loop hands it to the calls that fulfil input requests too.
+	// The upstream call runs under the request's own context, registered so
+	// that ending the link cancels it too.
 	callCtx, done := l.callContext(requestContext(ctx))
 	defer done()
 	ss, _ := req.GetSession().(*mcp.ServerSession)
@@ -604,10 +602,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := callToolParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
-			q.InputResponses, q.RequestState = responses, state
-			return u.session.CallTool(callCtx, q)
-		})
+		return l.relayMRTR(callCtx, ss, func() (mcp.Result, error) { return u.session.CallTool(callCtx, q) })
 	case *mcp.ListToolsParams:
 		return u.session.ListTools(callCtx, listToolsParams(p))
 	case *mcp.ListPromptsParams:
@@ -616,10 +611,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := getPromptParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
-			q.InputResponses, q.RequestState = responses, state
-			return u.session.GetPrompt(callCtx, q)
-		})
+		return l.relayMRTR(callCtx, ss, func() (mcp.Result, error) { return u.session.GetPrompt(callCtx, q) })
 	case *mcp.ListResourcesParams:
 		return u.session.ListResources(callCtx, listResourcesParams(p))
 	case *mcp.ListResourceTemplatesParams:
@@ -628,56 +620,33 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 		q := readResourceParams(p)
 		release := l.swapProgressToken(u, ss, ctx, q)
 		defer release()
-		return l.relayMRTR(callCtx, ss, q.InputResponses, q.RequestState, func(responses mcp.InputResponseMap, state string) (mcp.Result, error) {
-			q.InputResponses, q.RequestState = responses, state
-			return u.session.ReadResource(callCtx, q)
-		})
+		return l.relayMRTR(callCtx, ss, func() (mcp.Result, error) { return u.session.ReadResource(callCtx, q) })
 	case *mcp.CompleteParams:
 		return u.session.Complete(callCtx, completeParams(p))
 	}
 	return next(ctx, method, req)
 }
 
-// relayMRTR runs a multi round-trip call on behalf of a legacy downstream
-// session, which cannot fulfil an input-required result itself; the SDK's
-// own loop for such clients sits inside the proxy's middleware and never
-// sees a forwarded result. The first round is the downstream's own request,
-// carrying the inputResponses and requestState it arrived with, which is
-// what a client's own retry arrives with; every later round carries what the
-// one before asked for and got. A result that asks for no input is final,
-// and a modern downstream gets every result as it came and retries itself.
-// A result that reports input required while carrying neither requests nor
-// state is the upstream shedding load, which a legacy client can only be
-// told by an error, as is reaching maxInputRounds. ss is the session the
-// request came from, which is what decides for a shared link.
-func (l *link) relayMRTR(ctx context.Context, ss *mcp.ServerSession, responses mcp.InputResponseMap, state string, call func(responses mcp.InputResponseMap, state string) (mcp.Result, error)) (mcp.Result, error) {
-	for round := 1; ; round++ {
-		res, err := call(responses, state)
-		if err != nil {
-			return nil, err
-		}
-		ask, ok := inputRequired(res)
-		if !ok {
-			return res, nil
-		}
-		down, err := l.downstreamFor(ss)
-		if err != nil {
-			return nil, err
-		}
-		if downstreamIsModern(down) {
-			return res, nil
-		}
-		if len(ask.requests) == 0 && ask.state == "" {
-			return nil, errBusy
-		}
-		if round >= maxInputRounds {
-			return nil, fmt.Errorf("multi-round-trip: exceeded maximum retries (%d)", maxInputRounds)
-		}
-		if responses, err = l.fulfilInputRequests(ctx, ask.requests); err != nil {
-			return nil, err
-		}
-		state = ask.state
+// relayMRTR forwards one of the calls that may come back asking for input. A
+// downstream that speaks the new protocol fulfils the input requests and
+// retries itself, so it gets every result as it came. A legacy one could be
+// asked only over a session, which this bridge keeps none of, so it is told
+// by an error; so is any client when the upstream sheds load, a result that
+// reports input required while asking for nothing. ss is the session the
+// request came from.
+func (l *link) relayMRTR(ctx context.Context, ss *mcp.ServerSession, call func() (mcp.Result, error)) (mcp.Result, error) {
+	res, err := call()
+	if err != nil {
+		return nil, err
 	}
+	ask, ok := inputRequired(res)
+	if !ok || (ss != nil && downstreamIsModern(ss)) {
+		return res, nil
+	}
+	if len(ask.requests) == 0 && ask.state == "" {
+		return nil, errBusy
+	}
+	return nil, errLegacyInput
 }
 
 // inputRequest is what an input-required result asks of the client.
@@ -716,57 +685,6 @@ func inputRequired(res mcp.Result) (inputRequest, bool) {
 func downstreamIsModern(ss *mcp.ServerSession) bool {
 	p := ss.InitializeParams()
 	return p != nil && p.ProtocolVersion >= minProtocolVersion
-}
-
-// downstreamFor returns the session an input-required result is decided for
-// when the request came from ss: a shared link serves every request under the
-// session it arrived on and has adopted none, so that session is its
-// downstream, while a session link's is the one it adopted.
-func (l *link) downstreamFor(ss *mcp.ServerSession) (*mcp.ServerSession, error) {
-	if l.shared {
-		if ss == nil {
-			return nil, errNoDownstream
-		}
-		return ss, nil
-	}
-	return l.downstream()
-}
-
-// fulfilInputRequests asks the downstream session to answer each of
-// requests, one at a time rather than the way the SDK fulfils them,
-// concurrently: a legacy session carries them all on the one stream of the
-// request they complete.
-func (l *link) fulfilInputRequests(ctx context.Context, requests mcp.InputRequestMap) (mcp.InputResponseMap, error) {
-	down, err := l.downstream()
-	if err != nil {
-		return nil, err
-	}
-	responses := make(mcp.InputResponseMap, len(requests))
-	for id, ir := range requests {
-		resp, err := fulfilInputRequest(ctx, down, ir)
-		if err != nil {
-			return nil, fmt.Errorf("multi-round-trip: fulfilling input request %q: %w", id, err)
-		}
-		responses[id] = resp
-	}
-	return responses, nil
-}
-
-// fulfilInputRequest asks down to answer one input request with the
-// server-to-client call its type names.
-func fulfilInputRequest(ctx context.Context, down *mcp.ServerSession, ir mcp.InputRequest) (mcp.InputResponse, error) {
-	switch p := ir.(type) {
-	case *mcp.ElicitParams:
-		return down.Elicit(ctx, p)
-	case *mcp.CreateMessageParams:
-		return down.CreateMessage(ctx, p)
-	case *mcp.CreateMessageWithToolsParams:
-		return down.CreateMessageWithTools(ctx, p)
-	case *mcp.ListRootsParams:
-		return down.ListRoots(ctx, p)
-	default:
-		return nil, fmt.Errorf("unknown input request type: %T", ir)
-	}
 }
 
 // errNoUpstream is the answer to a request that needs the upstream before

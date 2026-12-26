@@ -7,9 +7,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +150,66 @@ func TestBridge_CancelledLegacyCallCancelsUpstream(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("the cancellation reached the upstream after %v", elapsed)
+	}
+}
+
+func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+	err := cs.Subscribe(context.Background(), &mcp.SubscribeParams{URI: testutil.ResourceURI})
+	if err == nil || !strings.Contains(err.Error(), "subscriptions cannot reach") {
+		t.Fatalf("subscribe = %v, want an error saying subscriptions cannot reach a legacy client", err)
+	}
+	// Nothing may have reached the upstream either: its subscription would never be released.
+	env.b.mu.Lock()
+	l := env.b.shared
+	env.b.mu.Unlock()
+	l.subMu.Lock()
+	defer l.subMu.Unlock()
+	if len(l.subs) != 0 {
+		t.Errorf("the upstream was subscribed to %v", slices.Collect(maps.Keys(l.subs)))
+	}
+}
+
+func TestBridge_LegacyClientIsToldWhenTheUpstreamNeedsInput(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "elicit_mrtr", Arguments: map[string]any{"message": "q"}})
+	if err == nil || !strings.Contains(err.Error(), "needs input") {
+		t.Fatalf("elicit_mrtr = %v, want an error saying the upstream needs input", err)
+	}
+}
+
+// A result that reports input required while asking for nothing is the server
+// shedding load; a client can only be told by an error.
+func TestBridge_LoadSheddingIsAnError(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "shed"})
+	if err == nil || !strings.Contains(err.Error(), "the server is busy, retry later") {
+		t.Errorf("err = %v, want the load-shedding error", err)
+	}
+}
+
+// A tools/call that already carries inputResponses and requestState, which is
+// what a client's own retry arrives with, must reach the upstream with them.
+func TestBridge_ForwardsInputResponsesAlreadyOnTheRequest(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	cs := connectLegacy(t, env, nil)
+	defer cs.Close()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:           "elicit_mrtr",
+		Arguments:      map[string]any{"message": "q"},
+		InputResponses: mcp.InputResponseMap{"q": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"answer": "42"}}},
+		RequestState:   "s1",
+	})
+	if err != nil {
+		t.Fatalf("a call carrying its own inputResponses: %v", err)
+	}
+	if got := testutil.Text(t, res); got != "action=accept answer=42" {
+		t.Errorf("elicit_mrtr = %q, want the answer the request already carried", got)
 	}
 }
