@@ -596,7 +596,7 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 	}
 	// Every round, upstream and downstream alike, runs under callCtx: the
 	// relayMRTR loop hands it to the calls that fulfil input requests too.
-	callCtx, done := l.callContext(ctx)
+	callCtx, done := l.callContext(requestContext(ctx))
 	defer done()
 	ss, _ := req.GetSession().(*mcp.ServerSession)
 	switch p := req.GetParams().(type) {

@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atompi/mt/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -112,5 +115,38 @@ func TestBridge_LegacyClientGetsProgressDuringTheCall(t *testing.T) {
 		if fmt.Sprint(got.token) != "tok-1" || got.progress != want {
 			t.Errorf("notification = %+v, want token tok-1 and progress %v", got, want)
 		}
+	}
+}
+
+// The SDK ties a handler's context to the HTTP request only for requests of
+// the new protocol, and a cancellation notification from a legacy client
+// lands on a different temporary session. Without mt's own plumbing the
+// upstream call would run to its end.
+func TestBridge_CancelledLegacyCallCancelsUpstream(t *testing.T) {
+	env := startBridge(t, testutil.Dual, true, nil)
+	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "slow", Arguments: map[string]any{"ms": 5000}}); err == nil {
+		t.Error("a cancelled call must fail")
+	}
+	marker := filepath.Join(env.PidDir, "cancelled")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the upstream never observed the cancellation")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("the cancellation reached the upstream after %v", elapsed)
 	}
 }

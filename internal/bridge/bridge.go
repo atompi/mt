@@ -89,6 +89,9 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 		sdkOpts.SessionTimeout = o.SessionTimeout
 	}
 	var h http.Handler = mcp.NewStreamableHTTPHandler(b.getServer, sdkOpts)
+	if cfg.Stateless {
+		h = withRequestContext(h)
+	}
 	if !cfg.Stateless {
 		h = b.endCallsOnDelete(h)
 	}
@@ -105,6 +108,31 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 	// open indefinitely.
 	b.server = &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: idleTimeout}
 	return b, nil
+}
+
+// requestContextKey is where withRequestContext keeps the HTTP request's
+// own context.
+type requestContextKey struct{}
+
+// withRequestContext puts the HTTP request's own context where forward can
+// find it. The SDK cancels a handler when its client disconnects only for
+// requests of the new protocol; for the older ones the handler's context is
+// kept apart from the request's, so the bridge carries the request's context
+// along itself and forward runs the upstream call under that.
+func withRequestContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), requestContextKey{}, r.Context())
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// requestContext returns the HTTP request's context behind ctx, or ctx
+// itself when there is none.
+func requestContext(ctx context.Context) context.Context {
+	if req, ok := ctx.Value(requestContextKey{}).(context.Context); ok {
+		return req
+	}
+	return ctx
 }
 
 // Listen binds the configured address.
