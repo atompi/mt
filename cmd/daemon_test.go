@@ -265,7 +265,7 @@ func TestDaemon_SurvivesSIGHUP(t *testing.T) {
 func TestDaemon_SigtermLeavesNothingBehind(t *testing.T) {
 	c := writeConfig(t, testutil.Legacy, 0o600, logTo(t.TempDir(), ""))
 	pid := startDaemonOK(t, c)
-	cs := waitUntilConnected(t, c.url()) // its upstream stays up with the session
+	cs := waitUntilConnected(t, c.url()) // its upstream stays up with the bridge
 	defer cs.Close()
 	if err := terminate(pid); err != nil {
 		t.Fatal(err)

@@ -460,11 +460,12 @@ func (l *link) forward(ctx context.Context, next mcp.MethodHandler, method strin
 
 // relayMRTR forwards one of the calls that may come back asking for input. A
 // downstream that speaks the new protocol fulfils the input requests and
-// retries itself, so it gets every result as it came. A legacy one could be
-// asked only over a session, which this bridge keeps none of, so it is told
-// by an error; so is any client when the upstream sheds load, a result that
-// reports input required while asking for nothing. ss is the session the
-// request came from.
+// retries itself, so it gets every result as it came, one of the upstream
+// shedding load included. A legacy one could be asked only over a session,
+// which this bridge keeps none of, so it is told by an error: that the
+// upstream needs input, or, when the result reports input required while
+// asking for nothing, that the upstream is shedding load. ss is the session
+// the request came from.
 func (l *link) relayMRTR(ctx context.Context, ss *mcp.ServerSession, call func() (mcp.Result, error)) (mcp.Result, error) {
 	res, err := call()
 	if err != nil {
@@ -570,6 +571,10 @@ type tokened interface {
 // stream, then drops the entry. It does nothing when q carries no token or
 // the link has no prefix to mint one with, leaving the downstream token as
 // it is.
+//
+// ctx is the handler's, not the request's the upstream call runs under: the
+// entry's context is what the notification is sent under, to the downstream
+// session the handler owns, while a client's disconnect must cancel the call.
 func (l *link) swapProgressToken(u *upstream, ss *mcp.ServerSession, ctx context.Context, q tokened) func() {
 	orig := q.GetProgressToken()
 	if orig == nil {

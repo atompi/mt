@@ -107,7 +107,7 @@ func (u *upstream) settle() bool {
 // line the upstream writes to its stderr.
 func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
 	impl := &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
-	opts := upstreamClientOptions(clientOpts)
+	opts := withMultiRoundTripDisabled(clientOpts)
 
 	if memo != nil && memo.pinned() {
 		u, err := dialUpstream(ctx, cfg, impl, opts, legacySessionOptions(), timeout, stderrLines)
@@ -135,9 +135,11 @@ func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.Cli
 	return u, nil
 }
 
-// upstreamClientOptions fills in what every upstream client must carry, and
-// always works on a copy so the caller's options are not mutated.
-func upstreamClientOptions(clientOpts *mcp.ClientOptions) *mcp.ClientOptions {
+// withMultiRoundTripDisabled returns a copy of clientOpts with the SDK's own
+// retry loop turned off where the caller left the choice open: an
+// input-required result must come back as it is, for relayMRTR to judge by
+// the downstream's generation. The caller's options are never mutated.
+func withMultiRoundTripDisabled(clientOpts *mcp.ClientOptions) *mcp.ClientOptions {
 	var opts mcp.ClientOptions
 	if clientOpts != nil {
 		opts = *clientOpts
