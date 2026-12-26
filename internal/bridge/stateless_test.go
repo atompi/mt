@@ -31,8 +31,12 @@ func connectModern(t *testing.T, env *testEnv, copts *mcp.ClientOptions) *mcp.Cl
 	return cs
 }
 
-func TestStateless_ServesModernClients(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func acceptElicitation(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"answer": "42"}}, nil
+}
+
+func TestBridge_ServesModernClients(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectModern(t, env, nil)
 	defer cs.Close()
 	ctx := context.Background()
@@ -54,8 +58,8 @@ func TestStateless_ServesModernClients(t *testing.T) {
 	}
 }
 
-func TestStateless_SharesOneUpstreamProcess(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_SharesOneUpstreamProcess(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	var wg sync.WaitGroup
 	for range 3 {
 		wg.Add(1)
@@ -81,8 +85,8 @@ func TestStateless_SharesOneUpstreamProcess(t *testing.T) {
 	}
 }
 
-func TestStateless_RequestCapabilitiesReachUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_RequestCapabilitiesReachUpstream(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	report := func(copts *mcp.ClientOptions) string {
 		return testutil.Call(t, context.Background(), connectModern(t, env, copts), "echo", map[string]any{"report_client": true})
 	}
@@ -98,8 +102,8 @@ func TestStateless_RequestCapabilitiesReachUpstream(t *testing.T) {
 	}
 }
 
-func TestStateless_RestartsUpstreamAfterItExits(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_RestartsUpstreamAfterItExits(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectModern(t, env, nil)
 	defer cs.Close()
 	ctx := context.Background()
@@ -121,8 +125,8 @@ func TestStateless_RestartsUpstreamAfterItExits(t *testing.T) {
 	}
 }
 
-func TestStateless_ForwardsListChangedAndResourceUpdates(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ForwardsListChangedAndResourceUpdates(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	watch := func() (*mcp.ClientOptions, <-chan struct{}, <-chan string) {
 		changed, updated := make(chan struct{}, 8), make(chan string, 8)
 		return &mcp.ClientOptions{
@@ -150,8 +154,8 @@ func TestStateless_ForwardsListChangedAndResourceUpdates(t *testing.T) {
 	}
 }
 
-func TestStateless_UnknownFutureVersionGetsACleanError(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_UnknownFutureVersionGetsACleanError(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	body := `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}`
 	resp := post(t, context.Background(), env, body, map[string]string{
 		"MCP-Protocol-Version": "2027-01-01",
@@ -166,8 +170,8 @@ func TestStateless_UnknownFutureVersionGetsACleanError(t *testing.T) {
 	}
 }
 
-func TestStateless_LegacyUpstreamServesModernClients(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, true, nil)
+func TestBridge_LegacyUpstreamServesModernClients(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	cs := connectModern(t, env, nil)
 	defer cs.Close()
 	ctx := context.Background()
@@ -185,7 +189,7 @@ func TestStateless_LegacyUpstreamServesModernClients(t *testing.T) {
 }
 
 func TestBridge_AuthRunsBeforeTheHandler(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	req, _ := http.NewRequest(http.MethodPost, env.URL, strings.NewReader(initializeBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -199,8 +203,8 @@ func TestBridge_AuthRunsBeforeTheHandler(t *testing.T) {
 	}
 }
 
-func TestStateless_ForwardsProgressNotifications(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ForwardsProgressNotifications(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	copts, updates := collectProgress()
 	cs := connectModern(t, env, copts)
 	defer cs.Close()
@@ -216,8 +220,8 @@ func TestStateless_ForwardsProgressNotifications(t *testing.T) {
 	}
 }
 
-func TestStateless_CancelledCallCancelsUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_CancelledCallCancelsUpstream(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectModern(t, env, nil)
 	defer cs.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -242,8 +246,8 @@ func TestStateless_CancelledCallCancelsUpstream(t *testing.T) {
 	}
 }
 
-func TestStateless_ModernClientHandlesInputRequests(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ModernClientHandlesInputRequests(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectModern(t, env, &mcp.ClientOptions{ElicitationHandler: acceptElicitation})
 	defer cs.Close()
 	want := "action=accept answer=42"
@@ -255,8 +259,8 @@ func TestStateless_ModernClientHandlesInputRequests(t *testing.T) {
 // The shared upstream belongs to the bridge, not to any session, so nothing
 // reclaims it on a session ending; Serve's contract that it waits for upstream
 // processes to exit must hold for it too.
-func TestStateless_ShutdownStopsTheSharedUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ShutdownStopsTheSharedUpstream(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	ctx := context.Background()
 	testutil.Call(t, ctx, connectModern(t, env, nil), "echo", map[string]any{"name": "x"})
 	testutil.WaitLivePIDs(t, env.PidDir, 1)
@@ -273,8 +277,8 @@ func TestStateless_ShutdownStopsTheSharedUpstream(t *testing.T) {
 // instead of sitting on a stream nothing will ever speak on. The SDK client
 // reopens a resource listen only once the old one has ended, so an update
 // arriving after a resubscribe proves the old listen did.
-func TestStateless_ExitedUpstreamEndsItsListens(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ExitedUpstreamEndsItsListens(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	updated := make(chan string, 8)
 	copts := &mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
 		updated <- req.Params.URI
@@ -306,16 +310,19 @@ func TestStateless_ExitedUpstreamEndsItsListens(t *testing.T) {
 	}
 }
 
-func TestStateful_DualEraClientFallsBackToInitialize(t *testing.T) {
-	env := startBridge(t, testutil.Dual, false, nil)
+// A dual-era client probes with server/discover. The probe is answered now,
+// so the client no longer falls back to initialize.
+func TestBridge_DualEraClientIsServedModern(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	_, cs, err := testutil.ConnectModern(context.Background(), env.URL, env.Token, nil)
 	if err != nil {
-		t.Fatalf("a dual-era client must fall back to initialize: %v", err)
+		t.Fatalf("a dual-era client must connect: %v", err)
 	}
 	defer cs.Close()
-	if cs.InitializeResult().ProtocolVersion != "2025-11-25" {
-		t.Errorf("negotiated %q, want the legacy handshake", cs.InitializeResult().ProtocolVersion)
+	if got := cs.InitializeResult().ProtocolVersion; got != minProtocolVersion {
+		t.Errorf("negotiated %q, want the new protocol", got)
 	}
+	testutil.WaitLivePIDs(t, env.PidDir, 1)
 }
 
 // A shared link exists before its proxy server does: sharedLink connects the
@@ -330,7 +337,7 @@ func TestSharedLink_DropsNotificationsBeforeTheProxyIsMounted(t *testing.T) {
 	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
 	// The state sharedLink is in between creating the link and mounting
 	// its proxy.
-	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix(), shared: true}
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
 	ctx := context.Background()
 	for _, kind := range []string{listTools, listPrompts, listResources} {
 		l.listChanged(ctx, kind)
@@ -338,34 +345,11 @@ func TestSharedLink_DropsNotificationsBeforeTheProxyIsMounted(t *testing.T) {
 			t.Errorf("list change of %q without a proxy server was not dropped with a log:\n%s", kind, logs.String())
 		}
 	}
-	l.sharedClientOptions().ResourceUpdatedHandler(ctx, &mcp.ResourceUpdatedNotificationRequest{
+	l.upstreamClientOptions().ResourceUpdatedHandler(ctx, &mcp.ResourceUpdatedNotificationRequest{
 		Params: &mcp.ResourceUpdatedNotificationParams{URI: testutil.ResourceURI},
 	})
 	if !strings.Contains(logs.String(), "dropping notification before the proxy is mounted") {
 		t.Errorf("a resource update without a proxy server was not dropped with a log:\n%s", logs.String())
-	}
-}
-
-// A modern client that skips server/discover and sends a modern version
-// header gets mt's plain-text 400: nothing is logged, no upstream starts
-// and no link is minted for the request.
-func TestStateful_ModernVersionHeaderIsRejectedByTheBridge(t *testing.T) {
-	env := startBridge(t, testutil.Dual, false, nil)
-	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`
-	resp := post(t, context.Background(), env, body, map[string]string{
-		"MCP-Protocol-Version": "2026-07-28",
-		"Mcp-Method":           "tools/list",
-	})
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusBadRequest || strings.Contains(string(raw), "jsonrpc") || !strings.Contains(string(raw), "set stateless: true") {
-		t.Errorf("status = %d, body %s", resp.StatusCode, raw)
-	}
-	waitForLinks(t, env, 0)
-	if pids := testutil.LivePIDs(env.PidDir); len(pids) != 0 {
-		t.Errorf("a rejected request started upstream processes: %v", pids)
-	}
-	if logs := env.Logs.String(); strings.Contains(logs, "level=WARN") {
-		t.Errorf("a mode rejection was logged:\n%s", logs)
 	}
 }
 
@@ -376,7 +360,7 @@ func TestStateful_ModernVersionHeaderIsRejectedByTheBridge(t *testing.T) {
 // connect of its own, so the failure is logged once per request; what must
 // hold is that every one of those lines carries the cause.
 func TestBridge_FailedSharedConnectIsLoggedWithItsCause(t *testing.T) {
-	env := startBridge(t, testutil.Dead, true, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
+	env := startBridge(t, testutil.Dead, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, _, err := testutil.ConnectModern(ctx, env.URL, env.Token, nil); err == nil {
@@ -404,8 +388,8 @@ func TestBridge_FailedSharedConnectIsLoggedWithItsCause(t *testing.T) {
 // barrier under concurrency: each client's progress notifications must come
 // back, in order, with its own token on its own request's stream, whatever
 // the other clients' calls are doing to the counters in the meantime.
-func TestStateless_ConcurrentTokenedCallsOnTheSharedLink(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+func TestBridge_ConcurrentTokenedCallsOnTheSharedLink(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	const clients, calls = 4, 5
 	type observed struct {
 		client int

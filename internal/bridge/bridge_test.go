@@ -55,7 +55,7 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // startBridge runs one bridge whose upstream is the fixture with the given behavior.
-func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Options)) *testEnv {
+func startBridge(t *testing.T, behavior string, tune func(*Options)) *testEnv {
 	t.Helper()
 	pidDir := t.TempDir()
 	cmd, args, env := testutil.Command(behavior, pidDir)
@@ -68,7 +68,7 @@ func startBridge(t *testing.T, behavior string, stateless bool, tune func(*Optio
 	if tune != nil {
 		tune(opts)
 	}
-	b, err := New(config.Bridge{Name: "abc", Listen: "127.0.0.1:0", Token: "secret", Stateless: stateless, Cmd: cmd, Args: args, Env: env}, opts)
+	b, err := New(config.Bridge{Name: "abc", Listen: "127.0.0.1:0", Token: "secret", Cmd: cmd, Args: args, Env: env}, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func post(t *testing.T, ctx context.Context, env *testEnv, body string, headers 
 }
 
 func TestBridge_RejectsUnauthenticatedRequestsBeforeTouchingUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+	env := startBridge(t, testutil.Legacy, nil)
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 		req, _ := http.NewRequest(method, env.URL, strings.NewReader(body))
@@ -162,7 +162,7 @@ func TestBridge_RejectsUnauthenticatedRequestsBeforeTouchingUpstream(t *testing.
 }
 
 func TestBridge_ServesOnlyTheMCPPath(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+	env := startBridge(t, testutil.Legacy, nil)
 	root := strings.TrimSuffix(env.URL, EndpointPath)
 	resp, err := http.Get(root) // no token, so a wrong path must not even reach auth
 	if err != nil {
@@ -175,7 +175,7 @@ func TestBridge_ServesOnlyTheMCPPath(t *testing.T) {
 }
 
 func TestBridge_RejectsCrossSiteBrowserRequests(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+	env := startBridge(t, testutil.Legacy, nil)
 	resp := post(t, context.Background(), env, initializeBody, map[string]string{
 		"Sec-Fetch-Site": "cross-site",
 		"Sec-Fetch-Mode": "cors",
@@ -213,35 +213,34 @@ func TestBridge_ServeReturnsWhenTheListenerFails(t *testing.T) {
 }
 
 // sdkSessionLines are the SDK's session bookkeeping records, all logged at
-// Info by the SDK; on a stateless bridge a session is minted per request.
-var sdkSessionLines = []string{"server connecting", "server session connected", "session initialized", "client log level set", "server session disconnected"}
+// Info by the SDK; a session is minted per request. "session initialized",
+// which only the notifications/initialized handler logs, is not among them:
+// the SDK closes that notification's temporary session before its read loop
+// dispatches it, so the handler never runs on a stateless bridge.
+var sdkSessionLines = []string{"server connecting", "server session connected", "client log level set", "server session disconnected"}
 
-// The SDK's session lines are bookkeeping, not events, and at Info added two
-// or three per request in stateless mode. They reach mt's logger at Debug,
-// so they show with --debug and not otherwise, while mt's own Info lines keep
-// their level.
+// The SDK's session lines are bookkeeping, not events, and at Info add two
+// or three per request. They reach mt's logger at Debug, so they show with
+// --debug and not otherwise, while mt's own Info lines keep their level.
 func TestBridge_SDKSessionLinesAreLoggedAtDebug(t *testing.T) {
-	// run drives one bridge of the given mode through a session that makes
-	// the SDK log every session line a mode has to log, and returns what the
-	// bridge's logger wrote once Serve has returned.
-	run := func(t *testing.T, stateless bool, level slog.Level) string {
+	// run drives one bridge through requests that make the SDK log every
+	// session line there is, from a client of each generation, and returns
+	// what the bridge's logger wrote once Serve has returned.
+	run := func(t *testing.T, level slog.Level) string {
 		t.Helper()
 		var buf bytes.Buffer
 		out := &lockedWriter{w: &buf}
-		env := startBridge(t, testutil.Dual, stateless, func(o *Options) {
+		env := startBridge(t, testutil.Dual, func(o *Options) {
 			o.Logger = slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 		})
-		if stateless {
-			cs := connectModern(t, env, nil)
-			testutil.Call(t, context.Background(), cs, "echo", map[string]any{"name": "x"})
-			cs.Close()
-		} else {
-			cs := connectLegacy(t, env, nil)
-			if err := cs.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
-				t.Fatal(err)
-			}
-			cs.Close()
+		modern := connectModern(t, env, nil)
+		testutil.Call(t, context.Background(), modern, "echo", map[string]any{"name": "x"})
+		modern.Close()
+		legacy := connectLegacy(t, env, nil)
+		if err := legacy.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "info"}); err != nil {
+			t.Fatal(err)
 		}
+		legacy.Close()
 		if err := env.stop(); err != nil {
 			t.Fatal(err)
 		}
@@ -251,29 +250,21 @@ func TestBridge_SDKSessionLinesAreLoggedAtDebug(t *testing.T) {
 	}
 
 	// At Info the SDK's lines are dropped and mt's own survive.
-	var info bytes.Buffer
-	for _, stateless := range []bool{true, false} {
-		info.WriteString(run(t, stateless, slog.LevelInfo))
-	}
+	info := run(t, slog.LevelInfo)
 	for _, line := range sdkSessionLines {
-		if strings.Contains(info.String(), line) {
-			t.Errorf("an SDK session line reached an Info-level log: %q\n%s", line, info.String())
+		if strings.Contains(info, line) {
+			t.Errorf("an SDK session line reached an Info-level log: %q\n%s", line, info)
 		}
 	}
-	if !strings.Contains(info.String(), `level=INFO msg="upstream process started"`) || !strings.Contains(info.String(), `level=INFO msg="bridge listening"`) {
-		t.Errorf("mt's own Info lines were demoted:\n%s", info.String())
+	if !strings.Contains(info, `level=INFO msg="upstream process started"`) || !strings.Contains(info, `level=INFO msg="bridge listening"`) {
+		t.Errorf("mt's own Info lines were demoted:\n%s", info)
 	}
 
 	// At Debug they appear, at Debug.
-	for _, stateless := range []bool{true, false} {
-		text := run(t, stateless, slog.LevelDebug)
-		for _, line := range sdkSessionLines {
-			if stateless && (line == "session initialized" || line == "client log level set") {
-				continue // a modern request initializes nothing and sets no level
-			}
-			if !strings.Contains(text, `level=DEBUG msg="`+line+`"`) {
-				t.Errorf("stateless %v: SDK session line %q is not logged at Debug:\n%s", stateless, line, text)
-			}
+	text := run(t, slog.LevelDebug)
+	for _, line := range sdkSessionLines {
+		if !strings.Contains(text, `level=DEBUG msg="`+line+`"`) {
+			t.Errorf("SDK session line %q is not logged at Debug:\n%s", line, text)
 		}
 	}
 }
@@ -286,7 +277,7 @@ func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
 	prev := idleTimeout
 	idleTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { idleTimeout = prev })
-	env := startBridge(t, testutil.Legacy, false, nil)
+	env := startBridge(t, testutil.Legacy, nil)
 
 	// A request answered and the connection left idle: the server closes it,
 	// which the client sees as EOF, not as its own read deadline expiring.
@@ -312,24 +303,27 @@ func TestBridge_IdleConnectionsTimeOutButStreamsDoNot(t *testing.T) {
 		t.Errorf("the idle connection was closed after %v, before the %v timeout", elapsed, idleTimeout)
 	}
 
-	// A session's standalone stream, open across several timeouts, and a
-	// call on that session afterwards: both still work.
+	// A request stream in progress across several timeouts still runs to its
+	// end: it is an active connection, not an idle one.
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
-	time.Sleep(3 * idleTimeout)
-	if _, err := cs.ListTools(context.Background(), nil); err != nil {
-		t.Errorf("a session with an open stream did not survive the idle timeout: %v", err)
+	ms := 3*idleTimeout.Milliseconds() + 200
+	if got := testutil.Call(t, context.Background(), cs, "slow", map[string]any{"ms": ms}); got != "slow done" {
+		t.Errorf("a call in progress across the idle timeouts = %q", got)
 	}
 }
 
-func TestStateful_UpstreamStderrBecomesAWarnRecord(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+func TestBridge_UpstreamStderrBecomesAWarnRecord(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	defer connectLegacy(t, env, nil).Close()
 	waitForLog(t, env, `level=WARN msg="upstream stderr" component=bridge bridge=abc text="upstream stderr line"`)
 }
 
-func TestStateless_UpstreamStderrBecomesAWarnRecord(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, true, nil)
-	defer connectModern(t, env, nil).Close()
-	waitForLog(t, env, `level=WARN msg="upstream stderr" component=bridge bridge=abc text="upstream stderr line"`)
+func TestBridge_LoggingDoesNotMentionAMode(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
+	if logs := env.logs(); !strings.Contains(logs, `msg="bridge listening"`) {
+		t.Errorf("the bridge's start is not logged:\n%s", logs)
+	} else if strings.Contains(logs, "stateless=") {
+		t.Errorf("the log still names a mode:\n%s", logs)
+	}
 }

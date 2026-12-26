@@ -22,13 +22,12 @@ const (
 )
 
 type Bridge struct {
-	Name      string              `yaml:"name"`
-	Listen    string              `yaml:"listen"`
-	Token     string              `yaml:"token"`
-	Stateless bool                `yaml:"stateless"`
-	Cmd       string              `yaml:"cmd"`
-	Args      []string            `yaml:"args"`
-	Env       []map[string]string `yaml:"env"`
+	Name   string              `yaml:"name"`
+	Listen string              `yaml:"listen"`
+	Token  string              `yaml:"token"`
+	Cmd    string              `yaml:"cmd"`
+	Args   []string            `yaml:"args"`
+	Env    []map[string]string `yaml:"env"`
 }
 
 type Log struct {

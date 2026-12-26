@@ -63,15 +63,15 @@ func modernPost(t *testing.T, env *testEnv, method, name, params string) map[str
 	return reply.Result
 }
 
-// TestStateless_ForwardedResultsCarryAWireValidCacheScope pins what a
+// TestBridge_ForwardedResultsCarryAWireValidCacheScope pins what a
 // strict modern-protocol client checks on the wire: every forwarded result
 // that carries the protocol's cache fields names a valid cache scope, which
 // is "public" whenever the upstream left it out. The Silent upstream is
 // written by hand, so like a server built on another SDK it sends none of
 // the cache fields; it does not answer the modern probe, which is why the
 // connect timeout is shortened for the legacy fallback.
-func TestStateless_ForwardedResultsCarryAWireValidCacheScope(t *testing.T) {
-	env := startBridge(t, testutil.Silent, true, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
+func TestBridge_ForwardedResultsCarryAWireValidCacheScope(t *testing.T) {
+	env := startBridge(t, testutil.Silent, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
 	for _, tc := range []struct{ method, name, params string }{
 		{"tools/list", "", ""},
 		{"prompts/list", "", ""},

@@ -23,7 +23,7 @@ import (
 func TestBridge_ServesLegacyClients(t *testing.T) {
 	for _, behavior := range []string{testutil.Dual, testutil.Legacy} {
 		t.Run(behavior, func(t *testing.T) {
-			env := startBridge(t, behavior, true, nil)
+			env := startBridge(t, behavior, nil)
 			_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil)
 			if err != nil {
 				t.Fatalf("a legacy client must connect: %v", err)
@@ -44,7 +44,7 @@ func TestBridge_ServesLegacyClients(t *testing.T) {
 }
 
 func TestBridge_LegacyHandshakeAssignsNoSession(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	resp := post(t, context.Background(), env, initializeBody, nil)
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -82,7 +82,7 @@ func TestBridge_LegacyHandshakeAssignsNoSession(t *testing.T) {
 }
 
 func TestBridge_LegacyAndModernClientsShareOneUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	legacy := connectLegacy(t, env, nil)
 	defer legacy.Close()
 	modern := connectModern(t, env, nil)
@@ -100,7 +100,7 @@ func TestBridge_LegacyAndModernClientsShareOneUpstream(t *testing.T) {
 }
 
 func TestBridge_LegacyClientGetsProgressDuringTheCall(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, true, nil)
+	env := startBridge(t, testutil.Legacy, nil)
 	copts, updates := collectProgress()
 	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
 	if err != nil {
@@ -125,7 +125,7 @@ func TestBridge_LegacyClientGetsProgressDuringTheCall(t *testing.T) {
 // lands on a different temporary session. Without mt's own plumbing the
 // upstream call would run to its end.
 func TestBridge_CancelledLegacyCallCancelsUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +154,7 @@ func TestBridge_CancelledLegacyCallCancelsUpstream(t *testing.T) {
 }
 
 func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
 	err := cs.Subscribe(context.Background(), &mcp.SubscribeParams{URI: testutil.ResourceURI})
@@ -173,7 +173,7 @@ func TestBridge_LegacySubscriptionIsRefused(t *testing.T) {
 }
 
 func TestBridge_LegacyClientIsToldWhenTheUpstreamNeedsInput(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "elicit_mrtr", Arguments: map[string]any{"message": "q"}})
@@ -185,7 +185,7 @@ func TestBridge_LegacyClientIsToldWhenTheUpstreamNeedsInput(t *testing.T) {
 // A result that reports input required while asking for nothing is the server
 // shedding load; a client can only be told by an error.
 func TestBridge_LoadSheddingIsAnError(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "shed"})
@@ -197,7 +197,7 @@ func TestBridge_LoadSheddingIsAnError(t *testing.T) {
 // A tools/call that already carries inputResponses and requestState, which is
 // what a client's own retry arrives with, must reach the upstream with them.
 func TestBridge_ForwardsInputResponsesAlreadyOnTheRequest(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
+	env := startBridge(t, testutil.Dual, nil)
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{

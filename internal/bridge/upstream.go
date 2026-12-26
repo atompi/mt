@@ -98,31 +98,26 @@ func (u *upstream) settle() bool {
 }
 
 // connectUpstream starts cfg's command and handshakes with it as an MCP
-// client. ctx is the owner's lifetime context, never an HTTP request
-// context. impl is the identity the client presents to the upstream; nil
-// means mt's own. The first attempt lets the SDK probe server/discover; if
-// that times out, a fresh process gets a legacy initialize attempt, and
-// success there is pinned in memo. With memo already pinned, only the legacy
-// attempt is made. clientOpts may be nil for an identity-only client.
-// receive, when not nil, becomes a receiving middleware of the upstream
-// client, inside the one that counts the messages it handles. stderrLines,
-// when not nil, receives each non-blank line the upstream writes to its
-// stderr.
-func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, memo *eraMemo, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
-	if impl == nil {
-		impl = &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
-	}
+// client presenting mt's own identity. ctx is the owner's lifetime context,
+// never an HTTP request context. The first attempt lets the SDK probe
+// server/discover; if that times out, a fresh process gets a legacy
+// initialize attempt, and success there is pinned in memo. With memo already
+// pinned, only the legacy attempt is made. clientOpts may be nil for an
+// identity-only client. stderrLines, when not nil, receives each non-blank
+// line the upstream writes to its stderr.
+func connectUpstream(ctx context.Context, cfg config.Bridge, clientOpts *mcp.ClientOptions, memo *eraMemo, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
+	impl := &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
 	opts := upstreamClientOptions(clientOpts)
 
 	if memo != nil && memo.pinned() {
-		u, err := dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderrLines)
+		u, err := dialUpstream(ctx, cfg, impl, opts, legacySessionOptions(), timeout, stderrLines)
 		if err != nil {
 			return nil, fmt.Errorf("legacy connect: %w", err)
 		}
 		return u, nil
 	}
 
-	u, err := dialUpstream(ctx, cfg, impl, opts, receive, nil, timeout, stderrLines)
+	u, err := dialUpstream(ctx, cfg, impl, opts, nil, timeout, stderrLines)
 	if err == nil {
 		return u, nil
 	}
@@ -130,7 +125,7 @@ func connectUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implement
 	if !errors.Is(err, ErrConnectTimeout) {
 		return nil, first
 	}
-	u, err = dialUpstream(ctx, cfg, impl, opts, receive, legacySessionOptions(), timeout, stderrLines)
+	u, err = dialUpstream(ctx, cfg, impl, opts, legacySessionOptions(), timeout, stderrLines)
 	if err != nil {
 		return nil, errors.Join(first, fmt.Errorf("legacy connect: %w", err))
 	}
@@ -164,7 +159,7 @@ func legacySessionOptions() *mcp.ClientSessionOptions {
 // ErrConnectTimeout. The attempt stays bound to ctx, the owner's lifetime
 // context, throughout: the connect's context is derived from it and lives as
 // long as the connection does.
-func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, receive mcp.Middleware, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
+func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementation, clientOpts *mcp.ClientOptions, sessionOpts *mcp.ClientSessionOptions, timeout time.Duration, stderrLines func(line []byte)) (*upstream, error) {
 	cmd := exec.Command(cfg.Cmd, cfg.Args...)
 	cmd.Env = append(os.Environ(), cfg.EnvList()...)
 	// mt owns the Cmd, so mt bounds Wait: a grandchild that inherited the
@@ -179,13 +174,7 @@ func dialUpstream(ctx context.Context, cfg config.Bridge, impl *mcp.Implementati
 
 	in := newInbound()
 	client := mcp.NewClient(impl, clientOpts)
-	// Added in one call, the counting middleware stays the outermost, so a
-	// message receive answers without calling next is counted all the same.
-	receiving := []mcp.Middleware{in.middleware}
-	if receive != nil {
-		receiving = append(receiving, receive)
-	}
-	client.AddReceivingMiddleware(receiving...)
+	client.AddReceivingMiddleware(in.middleware)
 	transport := &startedTransport{inner: &mcp.CommandTransport{Command: cmd}, started: make(chan struct{}), inbound: in}
 
 	// connectCtx is the connection's own context: the SDK's reader stops

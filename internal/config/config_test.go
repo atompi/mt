@@ -14,7 +14,6 @@ const userSample = `mcps:
 - name: abc
   listen: 0.0.0.0:8080
   token: secret
-  stateless: false
   cmd: npx
   args:
   - abc
@@ -25,7 +24,6 @@ const userSample = `mcps:
 - name: bcd
   listen: 0.0.0.0:8081
   token: secret
-  stateless: true
   cmd: npx
   args:
   - bcd
@@ -53,10 +51,10 @@ func TestLoad_DecodesUserSample(t *testing.T) {
 		t.Fatalf("got %d bridges, want 2", len(got.MCPs))
 	}
 	abc, bcd := got.MCPs[0], got.MCPs[1]
-	if abc.Name != "abc" || abc.Listen != "0.0.0.0:8080" || abc.Token != "secret" || abc.Stateless {
+	if abc.Name != "abc" || abc.Listen != "0.0.0.0:8080" || abc.Token != "secret" {
 		t.Errorf("first bridge decoded as %+v", abc)
 	}
-	if !bcd.Stateless || !slices.Equal(bcd.Args, []string{"bcd", "--mcp"}) {
+	if !slices.Equal(bcd.Args, []string{"bcd", "--mcp"}) {
 		t.Errorf("second bridge decoded as %+v", bcd)
 	}
 	want := []map[string]string{{"ABC": "abc"}, {"BCD": "bcd"}}

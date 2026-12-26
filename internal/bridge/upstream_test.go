@@ -42,7 +42,7 @@ func TestConnectUpstream_DetectsTheUpstreamEra(t *testing.T) {
 	}{{testutil.Dual, false}, {testutil.Legacy, true}, {testutil.Modern, false}} {
 		cfg := upstreamConfig(t, tt.behavior)
 		memo := &eraMemo{}
-		u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 10*time.Second, nil)
+		u, err := connectUpstream(context.Background(), cfg, nil, memo, 10*time.Second, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.behavior, err)
 		}
@@ -57,7 +57,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Silent)
 	memo := &eraMemo{}
 	start := time.Now()
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
+	u, err := connectUpstream(context.Background(), cfg, nil, memo, 300*time.Millisecond, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 	u.Close()
 
 	start = time.Now()
-	u, err = connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
+	u, err = connectUpstream(context.Background(), cfg, nil, memo, 300*time.Millisecond, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestConnectUpstream_SilentUpstreamFallsBackAndIsRemembered(t *testing.T) {
 func TestConnectUpstream_DeadUpstreamTimesOutAndLeavesNoProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dead)
 	start := time.Now()
-	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 300*time.Millisecond, nil)
+	_, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 300*time.Millisecond, nil)
 	if !errors.Is(err, ErrConnectTimeout) || time.Since(start) > 5*time.Second {
 		t.Fatalf("err = %v after %v", err, time.Since(start))
 	}
@@ -91,7 +91,7 @@ func TestConnectUpstream_HandsStderrLinesToTheSink(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Env = append(cfg.Env, map[string]string{"ABC": "abc"})
 	var lines []string
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, func(line []byte) { lines = append(lines, string(line)) })
+	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, func(line []byte) { lines = append(lines, string(line)) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestConnectUpstream_HandsStderrLinesToTheSink(t *testing.T) {
 func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
 	cfg.Cmd = "mt-no-such-binary"
-	_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
+	_, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, nil)
 	if err == nil || !strings.Contains(err.Error(), "mt-no-such-binary") {
 		t.Fatalf("err = %v", err)
 	}
@@ -122,7 +122,7 @@ func TestConnectUpstream_BadCommandIsAnError(t *testing.T) {
 
 func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
+	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestUpstream_CloseStopsTheProcess(t *testing.T) {
 
 func TestUpstream_ReportsProcessExit(t *testing.T) {
 	cfg := upstreamConfig(t, testutil.Dual)
-	u, err := connectUpstream(context.Background(), cfg, nil, nil, nil, &eraMemo{}, 10*time.Second, nil)
+	u, err := connectUpstream(context.Background(), cfg, nil, &eraMemo{}, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestConnectUpstream_TimesOutThoughAGrandchildHoldsThePipes(t *testing.T) {
 	done := make(chan result, 1)
 	start := time.Now()
 	go func() {
-		_, err := connectUpstream(context.Background(), cfg, nil, nil, nil, memo, 300*time.Millisecond, nil)
+		_, err := connectUpstream(context.Background(), cfg, nil, memo, 300*time.Millisecond, nil)
 		done <- result{err, time.Since(start)}
 	}()
 	testutil.WaitLivePIDs(t, filepath.Join(dir, "grandchild"), 1) // the attempt is under way, and its process has a grandchild

@@ -7,12 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/atompi/mt/internal/config"
 	"github.com/atompi/mt/internal/testutil"
@@ -20,24 +17,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestStateful_InitializeMirrorsUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
-	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	got := cs.InitializeResult()
-	if got.ServerInfo.Name != testutil.ServerName || got.ServerInfo.Version != testutil.ServerVersion {
-		t.Errorf("serverInfo = %+v", got.ServerInfo)
-	}
-	if got.Instructions != testutil.Instructions || got.Capabilities.Tools == nil || got.ProtocolVersion != "2025-11-25" {
-		t.Errorf("initialize result = %+v", got)
-	}
-}
-
-func TestStateful_ForwardsToolRequests(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+func TestBridge_ForwardsToolRequests(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	ctx := context.Background()
 	_, cs, err := testutil.ConnectLegacy(ctx, env.URL, env.Token, nil)
 	if err != nil {
@@ -61,8 +42,8 @@ func TestStateful_ForwardsToolRequests(t *testing.T) {
 	}
 }
 
-func TestStateful_RequestLogNamesTheMethodAndTool(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+func TestBridge_RequestLogNamesTheMethodAndTool(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	ctx := context.Background()
 	cs := connectLegacy(t, env, nil)
 	testutil.Call(t, ctx, cs, "echo", map[string]any{"name": "mt"})
@@ -91,8 +72,8 @@ func TestStateful_RequestLogNamesTheMethodAndTool(t *testing.T) {
 	}
 }
 
-func TestStateful_ForwardsPromptsResourcesAndCompletion(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+func TestBridge_ForwardsPromptsResourcesAndCompletion(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	ctx := context.Background()
 	_, cs, err := testutil.ConnectLegacy(ctx, env.URL, env.Token, nil)
 	if err != nil {
@@ -137,8 +118,8 @@ func TestStateful_ForwardsPromptsResourcesAndCompletion(t *testing.T) {
 	}
 }
 
-func TestStateful_PassesRequestMetadataThrough(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
+func TestBridge_PassesRequestMetadataThrough(t *testing.T) {
+	env := startBridge(t, testutil.Legacy, nil)
 	ctx := context.Background()
 	_, cs, err := testutil.ConnectLegacy(ctx, env.URL, env.Token, nil)
 	if err != nil {
@@ -166,63 +147,9 @@ func TestStateful_PassesRequestMetadataThrough(t *testing.T) {
 	}
 }
 
-func TestStateful_ClientCapabilitiesReachUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
-	report := func(copts *mcp.ClientOptions) string {
-		_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cs.Close()
-		return testutil.Call(t, context.Background(), cs, "echo", map[string]any{"report_client": true})
-	}
-	withElicitation := report(&mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		return &mcp.ElicitResult{Action: "decline"}, nil
-	}})
-	without := report(nil)
-	for name, got := range map[string]string{"with elicitation": withElicitation, "without": without} {
-		if !strings.Contains(got, `"name":"`+testutil.ClientName+`"`) {
-			t.Errorf("%s: clientInfo did not reach the upstream: %s", name, got)
-		}
-	}
-	if !strings.Contains(withElicitation, `"elicitation"`) || strings.Contains(without, `"elicitation"`) {
-		t.Errorf("capabilities mismatch: with = %s, without = %s", withElicitation, without)
-	}
-}
-
-func TestStateful_CancelledCallCancelsUpstream(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
-	ctx := context.Background()
-	_, cs, err := testutil.ConnectLegacy(ctx, env.URL, env.Token, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	callCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if _, err := cs.CallTool(callCtx, &mcp.CallToolParams{Name: "slow", Arguments: map[string]any{"ms": 5000}}); err == nil {
-		t.Error("a cancelled call must fail")
-	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Errorf("the cancelled call took %v", elapsed)
-	}
-	marker := filepath.Join(env.PidDir, "cancelled")
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the upstream never observed the cancellation")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 func TestRestoreTokenRestoresTheDownstreamSide(t *testing.T) {
 	b := &Bridge{cfg: config.Bridge{Name: "abc"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	l := newLink(b, nil)
+	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
 	ctx := context.Background()
 	orig := "down-token"
 	token, release := l.registerToken(nil, ctx, orig)
@@ -266,16 +193,16 @@ func TestRestoreTokenRestoresTheDownstreamSide(t *testing.T) {
 // A forwarded request's _meta carries the protocol version of the upstream
 // leg, not the downstream's: the SDK client injects its own leg's version
 // only where the key is absent, so the strip in forwardedMeta is what keeps a
-// legacy upstream leg from seeing the modern version a stateless client
+// legacy upstream leg from seeing the modern version a modern client
 // declared, and a modern leg from seeing nothing where a legacy client
 // declared nothing.
 func TestForwardedMetaCarriesTheUpstreamLegsProtocolVersion(t *testing.T) {
 	const key = "io.modelcontextprotocol/protocolVersion"
-	report := func(t *testing.T, stateless bool, behavior string) map[string]any {
+	report := func(t *testing.T, modern bool, behavior string) map[string]any {
 		t.Helper()
-		env := startBridge(t, behavior, stateless, nil)
+		env := startBridge(t, behavior, nil)
 		var cs *mcp.ClientSession
-		if stateless {
+		if modern {
 			cs = connectModern(t, env, nil)
 		} else {
 			cs = connectLegacy(t, env, nil)
@@ -300,15 +227,15 @@ func TestForwardedMetaCarriesTheUpstreamLegsProtocolVersion(t *testing.T) {
 	}
 }
 
-// Era gating on a stateful bridge with a dual-era upstream, whose leg is the
-// modern one: ping and logging/setLevel, which a modern leg does not have,
-// fall through to the SDK's own answers rather than to an upstream that would
+// Era gating on a bridge with a dual-era upstream, whose leg is the modern
+// one: ping and logging/setLevel, which a modern leg does not have, fall
+// through to the SDK's own answers rather than to an upstream that would
 // reject them. A server/discover without the Mcp-Method header never reaches
-// the proxy at all: the SDK refuses the method on a legacy session, with no
+// the proxy at all: the SDK refuses the method on a legacy request, with no
 // modern _meta on the request, before its own gate hands anything to a
 // middleware, so there is no upstream round trip to forward.
-func TestStateful_DualEraUpstreamOnItsModernLeg(t *testing.T) {
-	env := startBridge(t, testutil.Dual, false, nil)
+func TestBridge_DualEraUpstreamOnItsModernLeg(t *testing.T) {
+	env := startBridge(t, testutil.Dual, nil)
 	ctx := context.Background()
 	cs := connectLegacy(t, env, nil)
 	defer cs.Close()
@@ -316,7 +243,7 @@ func TestStateful_DualEraUpstreamOnItsModernLeg(t *testing.T) {
 	resp := post(t, ctx, env, `{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}`, map[string]string{"Mcp-Session-Id": cs.ID()})
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "-32601") || strings.Contains(string(raw), testutil.Instructions) {
-		t.Errorf("a header-less server/discover on a legacy session: status %d, body %s", resp.StatusCode, raw)
+		t.Errorf("a header-less server/discover on a legacy request: status %d, body %s", resp.StatusCode, raw)
 	}
 	if err := cs.Ping(ctx, nil); err != nil {
 		t.Errorf("ping on a modern leg: %v", err)

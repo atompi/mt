@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -15,7 +14,6 @@ import (
 const (
 	methodSubscribe   = "resources/subscribe"
 	methodUnsubscribe = "resources/unsubscribe"
-	methodListRoots   = "roots/list"
 
 	notifyProgress        = "notifications/progress"
 	notifyLog             = "notifications/message"
@@ -25,29 +23,17 @@ const (
 	listTools     = "tools"
 	listPrompts   = "prompts"
 	listResources = "resources"
-
-	// sentinelName and sentinelURI identify the features notifyListChanged
-	// adds and removes; no upstream is likely to use either.
-	sentinelName = "mt-sentinel"
-	sentinelURI  = "mt://sentinel"
 )
 
 // settleTimeout bounds how long a call that minted a progress token waits
 // for the notifications the upstream sent before its response; past it the
-// response goes on, and a notification still queued takes the session's
-// standalone stream instead of the request's. A variable so tests can
-// shorten it.
+// response goes on, and a notification still queued finds no request to
+// deliver to and is dropped. A variable so tests can shorten it.
 var settleTimeout = time.Second
 
-var errSentinel = errors.New("mt's sentinel feature is never served")
-
-// errNoDownstream is the answer to an upstream's request that arrives while
-// the link has no downstream session to relay it to.
-var errNoDownstream = errors.New("no downstream session to relay the upstream's request to")
-
-// errNoProxy is the answer of a shared link's handler that needs the proxy
-// server while sharedLink has not mounted it yet, the window between the
-// upstream connecting and its identity being known.
+// errNoProxy is the answer of a handler that needs the proxy server while
+// sharedLink has not mounted it yet, the window between the upstream
+// connecting and its identity being known.
 var errNoProxy = errors.New("the proxy server is not mounted yet")
 
 // errLegacySubscribe answers resources/subscribe and resources/unsubscribe
@@ -64,12 +50,11 @@ func requestIsModern(req interface{ GetSession() mcp.Session }) bool {
 }
 
 // relayNotifications sets on opts the handlers that carry the upstream's
-// notifications to this link's downstream session. They advertise no
-// capability, and every upstream can emit notifications, so they are set on
-// every upstream client. A shared link's run from the moment its upstream
-// connects, before sharedLink mounts the proxy, and the ones that need the
-// proxy drop what arrives in that window, since no session is on the link
-// yet to receive it.
+// notifications to the client. They advertise no capability, and every
+// upstream can emit notifications, so they are set on the upstream client.
+// They run from the moment the upstream connects, before sharedLink mounts
+// the proxy, and the ones that need the proxy drop what arrives in that
+// window, since no session is on the link yet to receive it.
 func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 	opts.ProgressNotificationHandler = l.upstreamProgress
 	opts.LoggingMessageHandler = l.upstreamLog
@@ -92,24 +77,16 @@ func (l *link) relayNotifications(opts *mcp.ClientOptions) {
 	}
 }
 
-// route picks the downstream side for a notification of kind that the
-// upstream sent under ctx: the request whose progress token it quotes, or
-// else, with ctx itself, the link's session, which the SDK takes to mean the
-// session's standalone stream. A retired token takes the latter path with
-// the client's token already written back. ok is false when there is no
-// session to deliver to.
-func (l *link) route(ctx context.Context, kind string, p mcp.Params) (down *mcp.ServerSession, to context.Context, ok bool) {
+// route picks the downstream side for a notification of kind: the request
+// whose progress token it quotes. A notification quoting no minted token,
+// or a retired one whose request is gone, has nothing to deliver to and is
+// dropped; ok is false then.
+func (l *link) route(kind string, p mcp.Params) (down *mcp.ServerSession, to context.Context, ok bool) {
 	if down, to, ok := l.restoreToken(p); ok {
 		return down, to, true
 	}
-	l.mu.Lock()
-	down = l.down
-	l.mu.Unlock()
-	if down == nil {
-		l.drop(kind, "without a session")
-		return nil, nil, false
-	}
-	return down, ctx, true
+	l.drop(kind, "without a request to deliver it to")
+	return nil, nil, false
 }
 
 // drop logs at Debug a notification of kind that reached the link with no
@@ -118,27 +95,14 @@ func (l *link) drop(kind, why string) {
 	l.b.logger.Debug("dropping notification "+why, "component", "bridge", "bridge", l.b.cfg.Name, "notification", kind)
 }
 
-// downstream returns the link's downstream session, which is where an
-// upstream's request is relayed to. Unlike a notification it must be
-// answered, so a link without one is an error rather than a drop.
-func (l *link) downstream() (*mcp.ServerSession, error) {
-	l.mu.Lock()
-	down := l.down
-	l.mu.Unlock()
-	if down == nil {
-		return nil, errNoDownstream
-	}
-	return down, nil
-}
-
 func (l *link) upstreamProgress(ctx context.Context, req *mcp.ProgressNotificationClientRequest) {
-	if down, to, ok := l.route(ctx, notifyProgress, req.Params); ok {
+	if down, to, ok := l.route(notifyProgress, req.Params); ok {
 		l.undelivered(notifyProgress, down.NotifyProgress(to, req.Params))
 	}
 }
 
 func (l *link) upstreamLog(ctx context.Context, req *mcp.LoggingMessageRequest) {
-	if down, to, ok := l.route(ctx, notifyLog, req.Params); ok {
+	if down, to, ok := l.route(notifyLog, req.Params); ok {
 		l.undelivered(notifyLog, down.Log(to, req.Params))
 	}
 }
@@ -152,55 +116,23 @@ func (l *link) undelivered(kind string, err error) {
 }
 
 func (l *link) listChanged(ctx context.Context, kind string) {
-	var err error
-	if l.shared {
-		err = l.announceListChanged(ctx, kind)
-	} else {
-		err = l.notifyListChanged(ctx, kind)
-	}
-	if err != nil {
+	if err := l.announceListChanged(ctx, kind); err != nil {
 		l.b.logger.Debug("list change not announced", "component", "bridge", "bridge", l.b.cfg.Name, "list", kind, "error", err)
 	}
-}
-
-// notifyListChanged makes the SDK announce a change to the list of kind,
-// one of "tools", "prompts" or "resources", to the proxy server's legacy
-// sessions on their standalone streams. The SDK announces only changes to
-// its own features, so a sentinel feature goes in and comes straight out
-// again, and the SDK coalesces both into one notification after its
-// debounce. List requests are answered by forwarding, so the sentinel never
-// reaches a client.
-func (l *link) notifyListChanged(ctx context.Context, kind string) error {
-	s := l.proxy()
-	switch kind {
-	case listTools:
-		s.AddTool(&mcp.Tool{Name: sentinelName, InputSchema: json.RawMessage(`{"type":"object"}`)}, refuseSentinelTool)
-		s.RemoveTools(sentinelName)
-	case listPrompts:
-		s.AddPrompt(&mcp.Prompt{Name: sentinelName}, refuseSentinelPrompt)
-		s.RemovePrompts(sentinelName)
-	case listResources:
-		s.AddResource(&mcp.Resource{URI: sentinelURI, Name: sentinelName}, refuseSentinelResource)
-		s.RemoveResources(sentinelURI)
-	default:
-		return fmt.Errorf("unknown feature list %q", kind)
-	}
-	return nil
 }
 
 // announceTimeout bounds one session's list-changed announcement.
 const announceTimeout = 10 * time.Second
 
-// announceListChanged is the shared link's way of announcing a change to the
-// list of kind: every session of the proxy server is told on each of its
-// subscriptions/listen streams that asked for that list, which is the only
-// way a stateless client hears of one, as it has no standalone stream. The
-// proxy's own feature set is left alone, and a session with no listen for
-// the list hears nothing. Before the proxy is mounted there are no sessions
-// to tell, and the change is reported undelivered rather than announced.
-// Sessions are told each on its own goroutine and under its own deadline, so
-// a stalled stream holds up neither the others nor the upstream client's
-// handler that runs this.
+// announceListChanged announces a change to the list of kind: every session
+// of the proxy server is told on each of its subscriptions/listen streams
+// that asked for that list, which is the only way a client hears of one, as
+// none has a standalone stream. The proxy's own feature set is left alone,
+// and a session with no listen for the list hears nothing. Before the proxy
+// is mounted there are no sessions to tell, and the change is reported
+// undelivered rather than announced. Sessions are told each on its own
+// goroutine and under its own deadline, so a stalled stream holds up neither
+// the others nor the upstream client's handler that runs this.
 func (l *link) announceListChanged(ctx context.Context, kind string) error {
 	var notify func(*mcp.ServerSession, context.Context) error
 	switch kind {
@@ -229,26 +161,13 @@ func (l *link) announceListChanged(ctx context.Context, kind string) error {
 	return nil
 }
 
-func refuseSentinelTool(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	return nil, errSentinel
-}
-
-func refuseSentinelPrompt(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return nil, errSentinel
-}
-
-func refuseSentinelResource(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	return nil, errSentinel
-}
-
 // subscribe relays resources/subscribe to the upstream. The upstream call
-// runs under the bridge's lifetime context, never the request's: in stateful
-// mode the upstream lives exactly as long as the link, and on a modern
+// runs under the bridge's lifetime context, never the request's: on a modern
 // upstream leg Subscribe keeps a listener alive under whatever context it is
 // given. The SDK records the downstream subscription only once this returns
-// nil. On the shared upstream, which every downstream listen is subscribed
-// through, the upstream hears of a URI when its first listen arrives and the
-// listens are counted, since its Unsubscribe would end them all.
+// nil. Every downstream listen is subscribed through the one upstream, so the
+// upstream hears of a URI when its first listen arrives and the listens are
+// counted, since its Unsubscribe would end them all.
 func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
 	if !requestIsModern(req) {
 		return errLegacySubscribe
@@ -256,9 +175,6 @@ func (l *link) subscribe(_ context.Context, req *mcp.SubscribeRequest) error {
 	u := l.upstream()
 	if u == nil {
 		return errNoUpstream(methodSubscribe)
-	}
-	if !l.shared {
-		return u.session.Subscribe(l.b.ctx, subscribeParams(req.Params))
 	}
 	l.subMu.Lock()
 	defer l.subMu.Unlock()
@@ -282,9 +198,6 @@ func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error
 	if u == nil {
 		return errNoUpstream(methodUnsubscribe)
 	}
-	if !l.shared {
-		return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
-	}
 	l.subMu.Lock()
 	defer l.subMu.Unlock()
 	if n := l.subs[req.Params.URI]; n > 1 {
@@ -293,67 +206,6 @@ func (l *link) unsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error
 	}
 	delete(l.subs, req.Params.URI)
 	return u.session.Unsubscribe(l.b.ctx, unsubscribeParams(req.Params))
-}
-
-// elicit relays the upstream's elicitation/create to the downstream session,
-// which answers it or returns the SDK's error for a session that cannot: a
-// modern one, where server-initiated requests are forbidden, or one that
-// never declared the capability. ctx is the upstream connection's; the SDK
-// runs this handler on its own, not under the downstream request the
-// elicitation serves. The call runs under a context ending with the link, so
-// a link that ends while the downstream has not answered does not wait for
-// it.
-func (l *link) elicit(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-	down, err := l.downstream()
-	if err != nil {
-		return nil, err
-	}
-	ctx, done := l.callContext(ctx)
-	defer done()
-	return down.Elicit(ctx, req.Params)
-}
-
-// createMessage relays the upstream's sampling/createMessage the way elicit
-// relays elicitation/create.
-func (l *link) createMessage(ctx context.Context, req *mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
-	down, err := l.downstream()
-	if err != nil {
-		return nil, err
-	}
-	ctx, done := l.callContext(ctx)
-	defer done()
-	return down.CreateMessage(ctx, req.Params)
-}
-
-// relayRootsList is a receiving middleware for the upstream client that
-// answers roots/list from the downstream session's roots instead of the
-// client's own, which are empty. Only a downstream that declared the roots
-// capability is asked; otherwise the SDK's handler refuses the method the
-// upstream's client never advertised.
-func (l *link) relayRootsList(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method != methodListRoots {
-			return next(ctx, method, req)
-		}
-		down, err := l.downstream()
-		if err != nil {
-			return nil, err
-		}
-		if !declaredRoots(down) {
-			return next(ctx, method, req)
-		}
-		ctx, done := l.callContext(ctx)
-		defer done()
-		return down.ListRoots(ctx, req.GetParams().(*mcp.ListRootsParams))
-	}
-}
-
-// declaredRoots reports whether the downstream client declared the roots
-// capability at initialize, which is what lets the upstream's client
-// advertise roots at all.
-func declaredRoots(ss *mcp.ServerSession) bool {
-	p := ss.InitializeParams()
-	return p != nil && p.Capabilities != nil && p.Capabilities.RootsV2 != nil
 }
 
 // inbound tracks how far the SDK has got with the requests and notifications

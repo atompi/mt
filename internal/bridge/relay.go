@@ -17,6 +17,8 @@ import (
 )
 
 const (
+	minProtocolVersion = "2026-07-28"
+
 	methodInitialize            = "initialize"
 	methodDiscover              = "server/discover"
 	methodListPrompts           = "prompts/list"
@@ -53,10 +55,6 @@ var errBusy = errors.New("the server is busy, retry later")
 // errLegacyInput answers a legacy client whose upstream needs input.
 var errLegacyInput = errors.New("the upstream needs input, which a client of protocol versions before 2026-07-28 can only be asked for over a session; this bridge keeps none")
 
-// errSessionEnded answers an initialize whose session ended while its
-// upstream was connecting: there is nobody left to serve the result to.
-var errSessionEnded = errors.New("the session ended while the upstream was connecting")
-
 // tokenEntry remembers the downstream side of a progress token the proxy
 // minted: the original token, the session to notify and the context the
 // request runs under. A retired entry keeps everything but ctx, so that a
@@ -68,45 +66,32 @@ type tokenEntry struct {
 	ctx  context.Context
 }
 
-// link is one proxy server together with the downstream session it serves
-// and that session's stdio upstream. A stateless bridge's shared link is the
-// exception that serves every request: it adopts no session, and the bridge
-// owns it.
+// link is the bridge's one proxy server together with its stdio upstream,
+// serving every request; the bridge owns it.
 type link struct {
 	b *Bridge
 
 	// server is the proxy server downstream connects to; guarded by mu,
-	// because a shared link's is created once its upstream is connected,
-	// by which time the upstream client's handlers on the link can be
-	// running. Read through proxy.
+	// because it is created once the upstream is connected, by which time
+	// the upstream client's handlers on the link can be running. Read
+	// through proxy.
 	server *mcp.Server
-
-	// shared reports that the link is the bridge's shared one, serving every
-	// request under the session the request arrived on rather than adopting
-	// a session of its own. Set at construction.
-	shared bool
 
 	// tokenPrefix makes the progress tokens this link mints unguessable, so
 	// that a downstream client cannot name one of them on a request the proxy
 	// does not mint for. It is empty when the prefix could not be generated,
-	// and then no token is minted. Set once by newLink.
+	// and then no token is minted. Set once at construction.
 	tokenPrefix string
 
-	mu   sync.Mutex
-	down *mcp.ServerSession
-	sid  string
-	up   *upstream
+	mu sync.Mutex
+	up *upstream
 	// pid is the upstream's pid as recorded at binding, so the start and
 	// exit lines agree even if the process died in between.
 	pid int
-	// finished is set by finish, under the same snapshot of the other
-	// fields, after which setUpstream refuses an upstream.
-	finished bool
 
-	// calls holds the cancel of every call the link has in flight on either
-	// side, toward the upstream and toward the downstream, and ending is set
-	// once the link started ending, after which every new call starts
-	// cancelled; both guarded by mu.
+	// calls holds the cancel of every call the link has in flight on the
+	// upstream, and ending is set once the link started ending, after which
+	// every new call starts cancelled; both guarded by mu.
 	calls  map[*inFlightCall]struct{}
 	ending bool
 
@@ -118,16 +103,13 @@ type link struct {
 	tokenSeq int
 
 	// subs counts, per resource URI, the downstream listens that want the
-	// shared upstream's updates, so that the upstream is subscribed on a
-	// URI's first listen and unsubscribed on its last. subMu guards it and
-	// is held across the upstream calls, so a subscribe and an unsubscribe
-	// of one URI never interleave.
+	// upstream's updates, so that the upstream is subscribed on a URI's
+	// first listen and unsubscribed on its last. subMu guards it and is held
+	// across the upstream calls, so a subscribe and an unsubscribe of one
+	// URI never interleave.
 	subMu sync.Mutex
 	subs  map[string]int
 
-	// initMu serializes initialize handling, so a client that sends it twice
-	// can never start two upstreams.
-	initMu     sync.Mutex
 	finishOnce sync.Once
 	done       chan struct{}
 }
@@ -137,35 +119,23 @@ type inFlightCall struct {
 	cancel context.CancelFunc
 }
 
-// newLink creates a proxy server whose identity is the upstream's once an
-// upstream exists; identity nil selects placeholders that advertise nothing.
-func newLink(b *Bridge, identity *mcp.InitializeResult) *link {
-	l := &link{b: b, done: make(chan struct{}), tokenPrefix: randomTokenPrefix()}
-	l.mountProxy(identity)
-	return l
-}
-
-// mountProxy creates the link's proxy server, with identity as newLink
-// describes it, wired to the link's subscription handlers and forwarding
-// middleware. A shared link calls it only once its upstream is connected,
-// since its identity is the upstream's, though its handlers needed the link
+// mountProxy creates the link's proxy server with the connected upstream's
+// identity, wired to the link's subscription handlers and forwarding
+// middleware. It runs once the upstream is connected, since the identity is
+// the upstream's, though the upstream client's handlers needed the link
 // before that; they can therefore run before the proxy exists, and the ones
 // that need it drop what arrives until then.
 func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	impl := &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
+	if identity.ServerInfo != nil {
+		impl = identity.ServerInfo
+	}
 	caps := &mcp.ServerCapabilities{}
-	var instructions string
-	if identity != nil {
-		if identity.ServerInfo != nil {
-			impl = identity.ServerInfo
-		}
-		if identity.Capabilities != nil {
-			caps = identity.Capabilities
-		}
-		instructions = identity.Instructions
+	if identity.Capabilities != nil {
+		caps = identity.Capabilities
 	}
 	server := mcp.NewServer(impl, &mcp.ServerOptions{
-		Instructions:       instructions,
+		Instructions:       identity.Instructions,
 		Capabilities:       caps,
 		Logger:             l.b.sdkLogger(),
 		SubscribeHandler:   l.subscribe,
@@ -177,10 +147,10 @@ func (l *link) mountProxy(identity *mcp.InitializeResult) {
 	l.server = server
 }
 
-// proxy returns the link's proxy server, or nil while a shared link's is
-// still to be mounted, a window only the upstream client's handlers run in;
-// every other caller runs from the proxy or after sharedLink has stored the
-// link, both of which mean the server exists.
+// proxy returns the link's proxy server, or nil while it is still to be
+// mounted, a window only the upstream client's handlers run in; every other
+// caller runs from the proxy or after sharedLink has stored the link, both
+// of which mean the server exists.
 func (l *link) proxy() *mcp.Server {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -197,22 +167,15 @@ func randomTokenPrefix() string {
 	return hex.EncodeToString(b)
 }
 
-// setUpstream binds the upstream this link relays to and logs its start,
-// reporting false without binding or logging when the link has finished
-// instead: the session can end while the upstream is connecting, and an
-// upstream bound then would be tracked by nobody and never closed. The start
-// is logged under the same lock as the binding, so it can never come after
-// the exit line finish logs for the same upstream.
-func (l *link) setUpstream(u *upstream) bool {
+// setUpstream binds the upstream this link relays to and logs its start.
+// The start is logged under the same lock as the binding, so it can never
+// come after the exit line finish logs for the same upstream.
+func (l *link) setUpstream(u *upstream) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.finished {
-		return false
-	}
 	l.up = u
 	l.pid = u.PID()
 	l.b.logger.Info("upstream process started", "component", "bridge", "bridge", l.b.cfg.Name, "pid", l.pid)
-	return true
 }
 
 func (l *link) upstream() *upstream {
@@ -221,15 +184,8 @@ func (l *link) upstream() *upstream {
 	return l.up
 }
 
-// sessionID is the ID of the downstream session the link adopted, or "".
-func (l *link) sessionID() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.sid
-}
-
 // callContext derives from ctx the context of one call the link makes on
-// either side, registered so that ending the link cancels it; the returned
+// the upstream, registered so that ending the link cancels it; the returned
 // function drops the registration and cancels the context once the call
 // returned. A link that is already ending hands out a cancelled context, so
 // no call outlives the link by starting after its teardown.
@@ -255,13 +211,11 @@ func (l *link) callContext(ctx context.Context) (context.Context, func()) {
 }
 
 // endCalls cancels every call the link has in flight and makes every later
-// one start cancelled. The SDK's Close drains in-flight handlers before it
-// closes anything, and a forwarded call parks its handler until the upstream
-// answers, while an upstream's request parks its handler until the
-// downstream does; at a teardown neither side may be left answering, and the
-// two can even wait on each other. Cancelling is what lets every handler
-// return, whereupon the SDK's close sequence runs and terminates the
-// upstream process.
+// one start cancelled. A forwarded call parks its handler until the upstream
+// answers, the SDK's session Close drains in-flight handlers before it
+// closes anything, and the upstream's Close waits for its connection to go
+// idle; cancelling is what lets every handler return, whereupon the SDK's
+// close sequence runs and terminates the upstream process.
 func (l *link) endCalls() {
 	l.mu.Lock()
 	l.ending = true
@@ -276,17 +230,10 @@ func (l *link) endCalls() {
 func (l *link) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		ss, _ := req.GetSession().(*mcp.ServerSession)
-		// The SDK closes a stateless request's session once the handler
-		// returns, so a shared link that adopted one would end with the
-		// first request; it serves each request under the session that
-		// request came on instead.
-		if ss != nil && !l.shared {
-			l.adopt(ss)
-		}
 		l.logRequest(ss, method, req.GetParams())
 		switch method {
 		case methodInitialize:
-			return l.initialize(ctx, next, req)
+			return next(ctx, methodInitialize, req)
 		case methodPing:
 			return l.forwardPing(ctx, next, req)
 		case methodSetLoggingLevel:
@@ -381,160 +328,54 @@ func defaultCacheScopeIfUnset(c *mcp.Cacheable) {
 	}
 }
 
-// adopt binds the link to its downstream session and starts watching it, so
-// the link is reclaimed whenever the session ends, whether or not initialize
-// ever arrived. It takes the bridge's mutex before the link's, the order
-// sharedLink takes too, so the two are never taken in opposite orders.
-func (l *link) adopt(ss *mcp.ServerSession) {
-	l.b.mu.Lock()
-	defer l.b.mu.Unlock()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.down != nil {
-		return
-	}
-	l.down, l.sid = ss, ss.ID()
-	l.b.links[l] = struct{}{}
-	go l.awaitDownstream(ss)
-}
-
-// abandon forgets a link whose creating request ended before the SDK ever
-// dispatched a message from it, as happens for a request it rejects before
-// dispatch. The check and the forgetting are one step, under the same lock
-// order as adopt, so a link adopted just as its request ends is not
-// forgotten while live.
-func (l *link) abandon() {
-	l.b.mu.Lock()
-	defer l.b.mu.Unlock()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.down == nil {
-		delete(l.b.links, l)
-	}
-}
-
-func (l *link) awaitDownstream(ss *mcp.ServerSession) {
-	_ = ss.Wait()
-	l.finish()
-}
-
 func (l *link) awaitUpstream(u *upstream) {
 	<-u.Done()
 	l.finish()
 }
 
-// finish closes whichever side is still open, logs the upstream's exit and
-// unregisters the link. It runs at most once per link, and the link stays
-// registered until its upstream has actually exited, so Serve's shutdown
-// waits for a teardown that is already under way. The shared link's
-// downstream is every session of its proxy server rather than one, and is
-// closed once the exit is logged: those sessions sit on listen streams an
+// finish ends the link, at most once. Its calls are ended first, then the
+// upstream is closed and its exit logged, and once the exit is logged every
+// session of the proxy server is closed: those sit on listen streams an
 // exited upstream will never speak on again, and closed, their clients can
 // listen again, against the link rebuilt in its place.
 func (l *link) finish() {
 	l.finishOnce.Do(func() {
 		// First, before anything is closed: a handler still parked on a call
-		// would hold the downstream Close below, and any late starter must
-		// not park on the upstream about to be closed.
+		// would hold the session Close below, and any late starter must not
+		// park on the upstream about to be closed.
 		l.endCalls()
 		l.mu.Lock()
-		l.finished = true
-		down, up, pid := l.down, l.up, l.pid
+		up, pid := l.up, l.pid
 		l.mu.Unlock()
-		if down != nil {
-			_ = down.Close()
+		up.Close()
+		<-up.Done()
+		// A nil wait error means the bridge closed the upstream; anything
+		// else is how the process ended on its own.
+		reason, err := "closed", up.Err()
+		if err != nil {
+			reason = "error"
 		}
-		if up != nil {
-			up.Close()
-			<-up.Done()
-			// A nil wait error means the bridge closed the upstream; anything
-			// else is how the process ended on its own.
-			reason, err := "closed", up.Err()
-			if err != nil {
-				reason = "error"
-			}
-			attrs := []any{"component", "bridge", "bridge", l.b.cfg.Name, "pid", pid, "reason", reason}
-			if err != nil {
-				attrs = append(attrs, "error", err)
-			}
-			l.b.logger.Info("upstream process exited", attrs...)
+		attrs := []any{"component", "bridge", "bridge", l.b.cfg.Name, "pid", pid, "reason", reason}
+		if err != nil {
+			attrs = append(attrs, "error", err)
 		}
-		if l.shared {
-			for ss := range l.proxy().Sessions() {
-				_ = ss.Close()
-			}
+		l.b.logger.Info("upstream process exited", attrs...)
+		for ss := range l.proxy().Sessions() {
+			_ = ss.Close()
 		}
-		l.b.forget(l)
 		close(l.done)
 	})
 }
 
-// reclaim ends the downstream session and waits for the upstream to be
-// closed. A link that never got a session has nothing to reclaim. The link's
-// calls are cancelled first: the session's Close drains in-flight handlers,
-// and a forwarded call parks its handler until the upstream answers.
-func (l *link) reclaim() {
-	l.endCalls()
-	l.mu.Lock()
-	down := l.down
-	l.mu.Unlock()
-	if down == nil {
-		return
-	}
-	_ = down.Close()
-	<-l.done
-}
-
-// release ends the shared link, which no session ever ends: its upstream is
-// closed directly, and the link is awaited the way reclaim awaits a session
-// link's, since finish runs from the upstream's exit. The link's calls are
-// cancelled first, as an upstream Close waits for its connection to go idle,
-// and a forwarded call is an outgoing request only a response retires.
+// release ends the link, which no session ever ends: its upstream is closed
+// directly and the link is awaited, since finish runs from the upstream's
+// exit. The link's calls are cancelled first, as an upstream Close waits for
+// its connection to go idle, and a forwarded call is an outgoing request
+// only a response retires.
 func (l *link) release() {
 	l.endCalls()
 	l.upstream().Close()
 	<-l.done
-}
-
-// initialize connects the upstream on the first initialize, lets the SDK
-// produce its own result and mirrors the upstream's identity into it.
-func (l *link) initialize(ctx context.Context, next mcp.MethodHandler, req mcp.Request) (mcp.Result, error) {
-	l.initMu.Lock()
-	defer l.initMu.Unlock()
-	if l.upstream() != nil {
-		return next(ctx, methodInitialize, req)
-	}
-	params, ok := req.GetParams().(*mcp.InitializeParams)
-	if !ok || params == nil {
-		return next(ctx, methodInitialize, req)
-	}
-	u, err := connectUpstream(l.b.ctx, l.b.cfg, clientIdentity(params), l.upstreamClientOptionsFor(params), l.relayRootsList, l.b.memo, l.b.opts.ConnectTimeout, l.b.upstreamStderr)
-	if err != nil {
-		l.b.logger.Warn("upstream connect failed", "component", "bridge", "bridge", l.b.cfg.Name, "error", err)
-		return nil, err
-	}
-	// A request the SDK cancelled must not leave the upstream it connected
-	// behind.
-	if err := ctx.Err(); err != nil {
-		u.Close()
-		return nil, err
-	}
-	res, err := next(ctx, methodInitialize, req)
-	if err != nil {
-		u.Close()
-		return nil, err
-	}
-	// The session may have ended while the request ran; the upstream is
-	// closed here rather than bound to a link nobody tracks any more.
-	if !l.setUpstream(u) {
-		u.Close()
-		return nil, errSessionEnded
-	}
-	go l.awaitUpstream(u)
-	if ir, ok := res.(*mcp.InitializeResult); ok {
-		return mirrorInitialize(ir, u.session.InitializeResult()), nil
-	}
-	return res, nil
 }
 
 // discover answers server/discover from the proxy itself unless a modern
@@ -687,12 +528,13 @@ func downstreamIsModern(ss *mcp.ServerSession) bool {
 	return p != nil && p.ProtocolVersion >= minProtocolVersion
 }
 
-// errNoUpstream is the answer to a request that needs the upstream before
-// initialize has connected one.
+// errNoUpstream is the answer to a request that finds no upstream bound to
+// the link. Sending again is the remedy: getServer connects the upstream
+// before it hands out the proxy, and reconnects one that has exited.
 func errNoUpstream(method string) error {
 	return &jsonrpc.Error{
 		Code:    jsonrpc.CodeInvalidRequest,
-		Message: fmt.Sprintf("no upstream for this session: initialize must succeed before %s", method),
+		Message: fmt.Sprintf("no upstream is connected for this bridge; send %s again", method),
 	}
 }
 
@@ -833,66 +675,16 @@ func (l *link) restoreToken(p mcp.Params) (*mcp.ServerSession, context.Context, 
 	return entry.down, entry.ctx, true
 }
 
-// clientIdentity is what the upstream client calls itself: the downstream
-// client's identity, or mt's own when the client gave none.
-func clientIdentity(p *mcp.InitializeParams) *mcp.Implementation {
-	if p.ClientInfo != nil {
-		return p.ClientInfo
-	}
-	return &mcp.Implementation{Name: upstreamClientName, Version: upstreamClientVersion}
-}
-
-// upstreamClientOptionsFor maps the downstream client's declared
-// capabilities onto the upstream client's. An elicitation or sampling handler
-// is set only when the downstream declared the matching capability, because
-// the SDK advertises every capability that has a handler; the notification
-// handlers advertise nothing and are always set.
-func (l *link) upstreamClientOptionsFor(p *mcp.InitializeParams) *mcp.ClientOptions {
-	caps := &mcp.ClientCapabilities{}
-	if c := p.Capabilities; c != nil {
-		caps.Experimental = c.Experimental
-		caps.Extensions = c.Extensions
-		caps.RootsV2 = c.RootsV2
-		caps.Sampling = c.Sampling
-		caps.Elicitation = c.Elicitation
-	}
-	opts := &mcp.ClientOptions{Capabilities: caps, Logger: l.b.sdkLogger()}
-	if caps.Elicitation != nil {
-		opts.ElicitationHandler = l.elicit
-	}
-	if caps.Sampling != nil {
-		opts.CreateMessageHandler = l.createMessage
-	}
-	l.relayNotifications(opts)
-	return opts
-}
-
-// sharedClientOptions is the upstream client's options for the shared link.
-// The client is mt itself with no capabilities: a stateless server cannot
-// relay an upstream's requests to the client, so no elicitation or sampling
-// handler is set, and the downstream client's identity and capabilities
-// reach the upstream in each request's _meta instead. The notification
-// handlers are the link's, as for every upstream, and so is the logger the
-// SDK is given.
-func (l *link) sharedClientOptions() *mcp.ClientOptions {
+// upstreamClientOptions is the upstream client's options. The client is mt
+// itself with no capabilities: a stateless server cannot relay an upstream's
+// requests to the client, so no elicitation or sampling handler is set, and a
+// modern client's identity and capabilities reach the upstream in each
+// request's _meta instead. The notification handlers are the link's, and so
+// is the logger the SDK is given.
+func (l *link) upstreamClientOptions() *mcp.ClientOptions {
 	opts := &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}, Logger: l.b.sdkLogger()}
 	l.relayNotifications(opts)
 	return opts
-}
-
-// mirrorInitialize replaces the proxy's placeholder identity in res with the
-// upstream's, leaving the negotiated protocol version alone.
-func mirrorInitialize(res, up *mcp.InitializeResult) *mcp.InitializeResult {
-	if up == nil {
-		return res
-	}
-	out := *res
-	out.Capabilities = up.Capabilities
-	out.Instructions = up.Instructions
-	if up.ServerInfo != nil {
-		out.ServerInfo = up.ServerInfo
-	}
-	return &out
 }
 
 // stripProtocolVersion replaces p's metadata in place with a copy that omits
