@@ -184,7 +184,7 @@ mt 这边：
 
 | 角色 | 软件 | 版本 |
 | --- | --- | --- |
-| mt | 本仓库 `go build -o <临时目录>/mt .` | 5f9e70d。工作树里带着本次尚未提交的文档改动，代码与该提交相同 |
+| mt | 本仓库 `go build -o <临时目录>/mt .` | 7d6c9c8。工作树里带着本次尚未提交的文档改动，代码与该提交相同 |
 | 上游 | `npx -y @modelcontextprotocol/server-everything` | 2.5.1（`initialize` 应答里 `serverInfo.version` 的值，名字是 `mcp-servers/everything`）。本机 npx 缓存里已有，这次没有下载 |
 | HTTP 客户端 | `npx -y @modelcontextprotocol/inspector --cli` | 2.20.0 |
 | HTTP 客户端 | curl 手造请求 | 8.24.0 |
