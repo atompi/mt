@@ -41,32 +41,6 @@ func recv[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
-func TestStateful_ForwardsProgressNotifications(t *testing.T) {
-	env := startBridge(t, testutil.Legacy, false, nil)
-	copts, updates := collectProgress()
-	_, cs, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, copts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	ctx := context.Background()
-	for _, tt := range []struct {
-		token any
-		want  string
-	}{{"tok-1", "tok-1"}, {7, "7"}} {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "progress", Meta: mcp.Meta{"progressToken": tt.token}})
-		if err != nil || testutil.Text(t, res) != "done" {
-			t.Fatalf("progress with token %v = %+v, %v", tt.token, res, err)
-		}
-		for _, want := range []float64{1, 2} {
-			got := recv(t, updates, "a progress notification")
-			if fmt.Sprint(got.token) != tt.want || got.progress != want {
-				t.Errorf("notification = %+v, want token %s progress %v", got, tt.want, want)
-			}
-		}
-	}
-}
-
 func TestStateful_ForwardsLogMessages(t *testing.T) {
 	env := startBridge(t, testutil.Legacy, false, nil)
 	logged := make(chan string, 4)

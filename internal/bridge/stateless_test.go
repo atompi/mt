@@ -81,24 +81,6 @@ func TestStateless_SharesOneUpstreamProcess(t *testing.T) {
 	}
 }
 
-func TestStateless_RejectsLegacyClients(t *testing.T) {
-	env := startBridge(t, testutil.Dual, true, nil)
-	resp := post(t, context.Background(), env, initializeBody, nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), `-32022`) || !strings.Contains(string(body), "stateless") {
-		t.Errorf("body = %s", body)
-	}
-	if _, _, err := testutil.ConnectLegacy(context.Background(), env.URL, env.Token, nil); err == nil {
-		t.Error("a legacy client must not connect to a stateless bridge")
-	}
-	if pids := testutil.LivePIDs(env.PidDir); len(pids) != 0 {
-		t.Errorf("rejected requests started upstream processes: %v", pids)
-	}
-}
-
 func TestStateless_RequestCapabilitiesReachUpstream(t *testing.T) {
 	env := startBridge(t, testutil.Dual, true, nil)
 	report := func(copts *mcp.ClientOptions) string {
@@ -202,7 +184,7 @@ func TestStateless_LegacyUpstreamServesModernClients(t *testing.T) {
 	}
 }
 
-func TestStateless_AuthRunsBeforeTheModeCheck(t *testing.T) {
+func TestBridge_AuthRunsBeforeTheHandler(t *testing.T) {
 	env := startBridge(t, testutil.Dual, true, nil)
 	req, _ := http.NewRequest(http.MethodPost, env.URL, strings.NewReader(initializeBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -387,10 +369,13 @@ func TestStateful_ModernVersionHeaderIsRejectedByTheBridge(t *testing.T) {
 	}
 }
 
-// A failed shared connect is logged once, with its cause: the request that
-// triggered it fails, and the operator reading the log sees one line, not a
-// warn with the cause followed by an error without it.
-func TestStateless_FailedSharedConnectIsLoggedOnceWithTheCause(t *testing.T) {
+// A failed shared connect is logged, with its cause: the request that
+// triggered it fails, and the operator reading the log sees the reason. A
+// client that can speak either generation probes first and falls back to
+// initialize when the probe fails, and each of its requests then triggers a
+// connect of its own, so the failure is logged once per request; what must
+// hold is that every one of those lines carries the cause.
+func TestBridge_FailedSharedConnectIsLoggedWithItsCause(t *testing.T) {
 	env := startBridge(t, testutil.Dead, true, func(o *Options) { o.ConnectTimeout = 300 * time.Millisecond })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -401,14 +386,16 @@ func TestStateless_FailedSharedConnectIsLoggedOnceWithTheCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs := env.Logs.String()
-	if n := strings.Count(logs, "upstream connect failed"); n != 1 {
-		t.Errorf("the failed connect was logged %d times, want once:\n%s", n, logs)
+	if !strings.Contains(logs, "upstream connect failed") {
+		t.Errorf("the failed connect was not logged:\n%s", logs)
+	}
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, "connect failed") && !strings.Contains(line, "error=") {
+			t.Errorf("a failed connect was logged without its cause: %s", line)
+		}
 	}
 	if strings.Contains(logs, "no shared link") {
 		t.Errorf("a second line without the cause was logged:\n%s", logs)
-	}
-	if !strings.Contains(logs, "connect failed") || !strings.Contains(logs, "error=") {
-		t.Errorf("the failure was logged without its cause:\n%s", logs)
 	}
 }
 

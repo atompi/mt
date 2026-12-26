@@ -93,7 +93,9 @@ func New(cfg config.Bridge, opts *Options) (*Bridge, error) {
 		h = b.endCallsOnDelete(h)
 	}
 	h = http.NewCrossOriginProtection().Handler(h)
-	h = checkMode(cfg.Stateless, h)
+	if !cfg.Stateless {
+		h = checkMode(h)
+	}
 	h = bearerAuth(cfg.Name, cfg.Token, o.Logger, h)
 	mux := http.NewServeMux()
 	mux.Handle(EndpointPath, h)
